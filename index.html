@@ -1,151 +1,211 @@
-
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#081321">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icon-192.png">
-<title>GOAL IQ</title>
-<style>
-:root{color-scheme:dark;--bg:#081321;--panel:#112238;--muted:#9aacc2;--green:#35d39a;--line:#263d57;--white:#f5f8fc}
-*{box-sizing:border-box}
-body{margin:0;background:linear-gradient(180deg,#0b1c30,#07111e);font:15px system-ui;color:var(--white);min-height:100vh}
-header{padding:22px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
-.logo{font-size:23px;font-weight:900;letter-spacing:1.5px}
-.logo span{color:var(--green)}
-.sub,.muted{color:var(--muted);font-size:12px}
-.pill{font-size:11px;color:var(--green);border:1px solid #28775d;border-radius:99px;padding:6px 9px}
-main{max-width:680px;margin:auto;padding:18px 15px 60px}
-.hero,.card,.stat{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;margin-bottom:12px}
-.hero{background:linear-gradient(120deg,#12304b,#123a3a)}
-.hero strong{display:block;font-size:30px;margin:5px 0}
-.hero p,.note{font-size:12px;color:var(--muted);line-height:1.5}
-.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
-.stat b{display:block;font-size:20px;margin-top:5px}
-.section-title{display:flex;justify-content:space-between;margin:22px 2px 12px;font-weight:750}
-.filters{display:flex;gap:8px;overflow:auto;margin-bottom:14px}
-button{border:1px solid var(--line);background:#172d46;color:white;padding:9px 13px;border-radius:99px;font-weight:650}
-button.active{background:var(--green);color:#062017}
-.league{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px}
-.teams{font-size:16px;font-weight:750;margin:12px 0}
-.status{font-size:11px;color:var(--green);font-weight:800}
-.note{margin-top:10px}
-.empty{text-align:center;padding:25px;color:var(--muted)}
-#message{font-size:12px;color:var(--muted);margin:10px 2px}
-footer{text-align:center;color:var(--muted);font-size:10px;margin:25px}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#081321">
+  <title>GOAL IQ — Football Research</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <style>
+    :root{color-scheme:dark;--bg:#07111e;--panel:#101e2e;--panel2:#14263a;--line:#263b52;--text:#edf5ff;--muted:#9aadc2;--green:#39d98a;--amber:#ffc66d;--red:#ff7b7b}
+    *{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#0b1b2c 0,#07111e 360px);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh}
+    .wrap{max-width:760px;margin:auto;padding:22px 15px 40px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    h1{font-size:28px;letter-spacing:1px;margin:0;font-weight:850}.sub{color:var(--muted);margin-top:3px}.live{font-size:11px;letter-spacing:1px;color:#071a12;background:var(--green);font-weight:800;padding:6px 10px;border-radius:20px}
+    .hero,.panel,.match{background:rgba(16,30,46,.96);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:16px}
+    .eyebrow{font-size:11px;color:var(--muted);letter-spacing:1.4px;font-weight:750}.target{font-size:25px;font-weight:850;margin:5px 0}.note{color:var(--muted);font-size:13px;line-height:1.5}
+    .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}.stat{background:var(--panel2);border-radius:12px;padding:12px}.stat strong{display:block;font-size:23px;margin-top:4px}
+    h2{font-size:18px;margin:0 0 12px}.filters{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+    .filter{border:1px solid var(--line);border-radius:22px;padding:9px 13px;background:#102033;color:var(--text);font-weight:650}
+    .filter.active{background:var(--green);color:#06170f;border-color:var(--green)}
+    button{cursor:pointer;font:inherit}.refresh{width:100%;padding:12px 14px;border:0;border-radius:12px;background:#1d8c60;color:white;font-weight:800;margin-top:10px}
+    .status{padding:13px;border-radius:12px;background:#0b1928;border:1px solid var(--line);color:var(--muted);line-height:1.5;margin-top:10px}
+    .status.error{border-color:#713c45;color:#ffc0c0}.match{padding:14px;margin-top:10px}.league{font-size:12px;color:var(--muted);margin-bottom:12px}.teams{display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center;font-weight:750}.team:last-child{text-align:right}.vs{color:var(--muted);font-size:12px}.meta{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:12px}.score{font-size:20px;font-weight:850;color:var(--green)}.pill{border:1px solid var(--line);border-radius:20px;padding:3px 8px}
+    .footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}.hidden{display:none!important}
+    @media(min-width:600px){.wrap{padding-top:30px}.hero{padding:20px}}
+  </style>
 </head>
 <body>
-<header>
-<div><div class="logo">GOAL <span>IQ</span></div><div class="sub">Football research dashboard</div></div>
-<div class="pill">LIVE DATA</div>
-</header>
-<main>
-<section class="hero">
-<small>DAILY ACCUMULATOR TARGET</small>
-<strong>3.00 <span style="font-size:14px">decimal odds</span></strong>
-<p>Target only. Never force a weak prediction. NO PICK is valid.</p>
-</section>
-<div class="stats">
-<div class="stat"><span class="muted">ALLOWED MARKETS</span><b>02</b></div>
-<div class="stat"><span class="muted">DAILY SCAN TARGET</span><b>20–50</b></div>
-</div>
-<div class="section-title">Today's Fixtures <span class="muted" id="date"></span></div>
-<div class="filters">
-<button class="active" data-filter="ALL">All</button>
-<button data-filter="BTTS">BTTS Yes</button>
-<button data-filter="OVER">Over 1.5</button>
-</div>
-<div id="message">Loading fixtures...</div>
-<div id="matches"></div>
-<button id="retry">↻ Refresh Matches</button>
-<div class="section-title">Prediction Status</div>
-<div class="card">
-<b>Prediction model: Not ready</b>
-<p class="note">Fixtures are real API data. BTTS and Over 1.5 recommendations will appear only after statistical research, model validation and odds integration.</p>
-</div>
-<footer>GOAL IQ • Live fixture data • No guaranteed results</footer>
+<main class="wrap">
+  <header class="top">
+    <div><h1>GOAL IQ</h1><div class="sub">Football research dashboard</div></div>
+    <span class="live">LIVE DATA</span>
+  </header>
+
+  <section class="hero">
+    <div class="eyebrow">DAILY ACCUMULATOR TARGET</div>
+    <div class="target">3.00 decimal odds</div>
+    <div class="note">Target only. Never force a weak prediction. NO PICK is valid.</div>
+    <div class="stats">
+      <div class="stat"><span class="eyebrow">ALLOWED MARKETS</span><strong>02</strong><span class="note">BTTS Yes · Over 1.5</span></div>
+      <div class="stat"><span class="eyebrow">DAILY SCAN TARGET</span><strong>20–50</strong><span class="note">Fixtures to research</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Today's Fixtures</h2>
+    <div class="filters" aria-label="Fixture filters">
+      <button class="filter active" data-filter="all">All</button>
+      <button class="filter" data-filter="btts">BTTS Yes</button>
+      <button class="filter" data-filter="over">Over 1.5</button>
+    </div>
+    <div id="message" class="status" role="status" aria-live="polite">Waiting to load fixtures…</div>
+    <div id="fixtures"></div>
+    <button id="refresh" class="refresh">↻ Refresh Matches</button>
+  </section>
+
+  <section class="panel">
+    <h2>Prediction Status</h2>
+    <div class="note"><strong style="color:var(--amber)">Prediction model: Not ready</strong><br>
+    Fixtures are real API data. BTTS and Over 1.5 recommendations will appear only after statistical research, model validation and odds integration.</div>
+  </section>
+  <div class="footer">GOAL IQ • Live fixture data • No guaranteed results</div>
 </main>
 <script>
-const API="https://goal-iq-5ay7.onrender.com/fixtures";
-let fixtures=[];
-let currentFilter="ALL";
+(() => {
+  "use strict";
+  const API_URL = "https://goal-iq-5ay7.onrender.com/fixtures";
+  const messageEl = document.getElementById("message");
+  const fixturesEl = document.getElementById("fixtures");
+  const refreshBtn = document.getElementById("refresh");
+  let allFixtures = [];
+  let activeFilter = "all";
 
-document.getElementById("date").textContent=
-new Intl.DateTimeFormat().format(new Date());
+  function dhakaDate() {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts(new Date());
+    const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
+    return `${p.year}-${p.month}-${p.day}`;
+  }
 
-function statusName(s){
-const names={NS:"UPCOMING",LIVE:"LIVE",1H:"LIVE",HT:"HALF TIME",2H:"LIVE",ET:"EXTRA TIME",P:"PENALTIES",FT:"FINISHED",AET:"FINISHED",PEN:"FINISHED",PST:"POSTPONED",CANC:"CANCELLED"};
-return names[s]||s||"UNKNOWN";
-}
+  function safeText(value, fallback = "TBA") {
+    return (value === null || value === undefined || value === "") ? fallback : String(value);
+  }
 
-function render(){
-const list=fixtures.filter(f=>{
-if(currentFilter==="ALL")return true;
-return false;
-});
-const box=document.getElementById("matches");
+  function matchTime(iso) {
+    if (!iso) return "Time TBA";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "Time TBA";
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Dhaka", day: "2-digit", month: "short",
+      hour: "2-digit", minute: "2-digit", hour12: true
+    }).format(d) + " (BD)";
+  }
 
-if(!list.length){
-box.innerHTML='<div class="card empty">No fixtures available for this filter.</div>';
-return;
-}
+  function statusText(f) {
+    const s = f.fixture && f.fixture.status;
+    return safeText(s && (s.short || s.long), "Scheduled");
+  }
 
-box.innerHTML=list.map(f=>{
-const home=f.teams?.home?.name||"Home";
-const away=f.teams?.away?.name||"Away";
-const league=f.league?.name||"Football";
-const country=f.league?.country||"";
-const st=f.fixture?.status?.short||"";
-const d=f.fixture?.date?new Date(f.fixture.date):null;
-const time=d?d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",timeZone:"Asia/Dhaka"}):"Time N/A";
-const goals=(f.goals?.home!=null)?`${f.goals.home} - ${f.goals.away}`:"VS";
+  function render() {
+    fixturesEl.innerHTML = "";
+    if (!allFixtures.length) return;
+    const list = allFixtures;
+    if (activeFilter !== "all") {
+      messageEl.className = "status";
+      messageEl.textContent = "Prediction model is not ready. These are fixtures only, not BTTS or Over 1.5 recommendations. Showing all available fixtures.";
+    } else {
+      messageEl.className = "status";
+      messageEl.textContent = `${list.length} fixtures loaded from the live football API. Match times are Bangladesh time.`;
+    }
 
-return `<article class="card">
-<div class="league"><span>${league} • ${country}</span><span>${time} BD</span></div>
-<div class="teams">${home} <span class="muted">vs</span> ${away}</div>
-<div class="league"><span>Score: ${goals}</span><span class="status">${statusName(st)}</span></div>
-<div class="note">Fixture data only • Prediction not available yet</div>
-</article>`;
-}).join("");
-}
+    list.forEach(f => {
+      const home = safeText(f.teams && f.teams.home && f.teams.home.name);
+      const away = safeText(f.teams && f.teams.away && f.teams.away.name);
+      const league = safeText(f.league && f.league.name, "League TBA");
+      const country = f.league && f.league.country ? ` · ${f.league.country}` : "";
+      const goals = f.goals || {};
+      const isPlayed = goals.home !== null && goals.home !== undefined && goals.away !== null && goals.away !== undefined;
+      const score = isPlayed ? `${goals.home} - ${goals.away}` : statusText(f);
+      const card = document.createElement("article");
+      card.className = "match";
+      const leagueEl = document.createElement("div");
+      leagueEl.className = "league";
+      leagueEl.textContent = league + country;
+      const teamsEl = document.createElement("div");
+      teamsEl.className = "teams";
+      const homeEl = document.createElement("div"); homeEl.className = "team"; homeEl.textContent = home;
+      const scoreEl = document.createElement("div"); scoreEl.className = "score"; scoreEl.textContent = score;
+      const awayEl = document.createElement("div"); awayEl.className = "team"; awayEl.textContent = away;
+      teamsEl.append(homeEl, scoreEl, awayEl);
+      const meta = document.createElement("div"); meta.className = "meta";
+      const time = document.createElement("span"); time.textContent = matchTime(f.fixture && f.fixture.date);
+      const status = document.createElement("span"); status.className = "pill"; status.textContent = statusText(f);
+      meta.append(time, status);
+      card.append(leagueEl, teamsEl, meta);
+      fixturesEl.appendChild(card);
+    });
+  }
 
-async function loadFixtures(){
-const msg=document.getElementById("message");
-const box=document.getElementById("matches");
-msg.textContent="Connecting to football API...";
-box.innerHTML="";
+  async function loadFixtures() {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Loading…";
+    messageEl.className = "status";
+    messageEl.textContent = "Loading fixtures…";
+    fixturesEl.innerHTML = "";
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const url = `${API_URL}?match_date=${encodeURIComponent(dhakaDate())}&_=${Date.now()}`;
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        cache: "no-store",
+        signal: controller.signal
+      });
+      if (!response.ok) throw new Error(`Server returned HTTP ${response.status}`);
+      const data = await response.json();
+      if (data && data.errors && Object.keys(data.errors).length) {
+        throw new Error("Football data provider returned an error: " + JSON.stringify(data.errors));
+      }
+      if (!data || !Array.isArray(data.response)) {
+        throw new Error("Unexpected API response. Fixture list was not found.");
+      }
+      allFixtures = data.response;
+      if (!allFixtures.length) {
+        messageEl.textContent = `No fixtures were returned for ${dhakaDate()} (Bangladesh date). Try Refresh Matches later.`;
+      } else {
+        render();
+      }
+    } catch (err) {
+      allFixtures = [];
+      messageEl.className = "status error";
+      if (err.name === "AbortError") {
+        messageEl.textContent = "Request timed out after 25 seconds. Tap Refresh Matches to try again.";
+      } else if (err instanceof TypeError) {
+        messageEl.textContent = "Could not connect to the football server. Check your internet connection, then tap Refresh Matches. Details: " + err.message;
+      } else {
+        messageEl.textContent = "Could not load fixtures: " + err.message;
+      }
+    } finally {
+      clearTimeout(timeout);
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "↻ Refresh Matches";
+    }
+  }
 
-try{
-const res=await fetch(API);
-if(!res.ok)throw new Error("Server error: "+res.status);
-const data=await res.json();
-if(data.errors && Object.keys(data.errors).length)throw new Error("Football API returned an error");
-fixtures=data.response||[];
-msg.textContent=`${fixtures.length} fixtures received from API`;
-render();
-}catch(e){
-msg.textContent="Could not load fixtures: "+e.message;
-box.innerHTML='<div class="card empty">Please check your connection and try again.</div>';
-}
-}
+  document.querySelectorAll(".filter").forEach(button => {
+    button.addEventListener("click", () => {
+      activeFilter = button.dataset.filter;
+      document.querySelectorAll(".filter").forEach(b => b.classList.toggle("active", b === button));
+      if (allFixtures.length) render();
+      else if (activeFilter !== "all") {
+        messageEl.textContent = "Prediction model is not ready. Load fixtures first; no market recommendations are available yet.";
+      }
+    });
+  });
 
-document.querySelectorAll("[data-filter]").forEach(b=>{
-b.addEventListener("click",()=>{
-document.querySelectorAll("[data-filter]").forEach(x=>x.classList.remove("active"));
-b.classList.add("active");
-currentFilter=b.dataset.filter;
-render();
-});
-});
+  refreshBtn.addEventListener("click", loadFixtures);
+  loadFixtures();
 
-document.getElementById("retry").addEventListener("click",loadFixtures);
-loadFixtures();
-if("serviceWorker" in navigator && location.protocol.startsWith("http")){
-navigator.serviceWorker.register("./sw.js").catch(()=>{});
-}
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    });
+  }
+})();
 </script>
 </body>
 </html>
