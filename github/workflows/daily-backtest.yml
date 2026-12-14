@@ -1,0 +1,29 @@
+
+name: GOAL IQ Daily Backtest
+
+on:
+  schedule:
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daily-backtest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Run GOAL IQ Backtest
+        run: |
+          mkdir -p reports
+          curl --fail --silent --show-error \
+            "https://goal-iq-5ay7.onrender.com/fd/backtest/multi?threshold=80" \
+            -o reports/daily-backtest.json
+
+      - name: Save daily report
+        uses: actions/upload-artifact@v4
+        with:
+          name: goal-iq-daily-backtest-${{ github.run_id }}
+          path: reports/daily-backtest.json
+          retention-days: 90
