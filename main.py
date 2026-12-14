@@ -1,169 +1,346 @@
 import os
-import time
-import requests
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="GOAL IQ API", version="2.0")
+app = FastAPI(
+    title="GOAL IQ API",
+    version="3.0",
+    description=(
+        "GOAL IQ research API. Historical frequencies are not calibrated "
+        "future probabilities. The 80% prediction gate stays closed."
+    ),
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://robeljahid1994-netizen.github.io",
-    ],
-    allow_methods=["GET"],
+    allow_origins=["https://robeljahid1994-netizen.github.io"],
+    allow_credentials=True,
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
-API_KEY = os.getenv("API_FOOTBALL_KEY")
-API_URL = "https://v3.football.api-sports.io"
-TIMEOUT_SECONDS = 20
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY")
+FOOTBALL_DATA_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN")
 
-# Small in-memory cache reduces repeat API calls while a Render instance is awake.
-_CACHE: Dict[str, Any] = {}
-CACHE_SECONDS = 300
+API_FOOTBALL_URL = "https://v3.football.api-sports.io"
+FOOTBALL_DATA_URL = "https://api.football-data.org/v4"
+
+# Competitions available in football-data.org's Free coverage list.
+# Access is still controlled by the user's subscription/token.
+FREE_COMPETITIONS = [
+    {"code": "PL", "name": "Premier League", "country": "England"},
+    {"code": "BL1", "name": "Bundesliga", "country": "Germany"},
+    {"code": "PD", "name": "La Liga", "country": "Spain"},
+    {"code": "SA", "name": "Serie A", "country": "Italy"},
+    {"code": "FL1", "name": "Ligue 1", "country": "France"},
+    {"code": "DED", "name": "Eredivisie", "country": "Netherlands"},
+    {"code": "PPL", "name": "Primeira Liga", "country": "Portugal"},
+    {"code": "EL1", "name": "Championship", "country": "England"},
+    {"code": "CL", "name": "UEFA Champions League", "country": "Europe"},
+    {"code": "BSA", "name": "Serie A", "country": "Brazil"},
+]
+
+_session = requests.Session()
+_cache: Dict[str, Any] = {}
+_cache_expiry: Dict[str, datetime] = {}
+CACHE_SECONDS = 180
 
 
-def api_get(endpoint: str, params: dict) -> dict:
-    if not API_KEY:
-        raise HTTPException(status_code=500, detail="API_FOOTBALL_KEY is not configured in Render.")
+def cached_get(url: str, headers: dict, params: Optional[dict] = None):
+    key = url + "|" + str(sorted((params or {}).items()))
+    now = datetime.now(timezone.utc)
+    if key in _cache and _cache_expiry.get(key, now) > now:
+        return _cache[key]
     try:
-        response = requests.get(
-            f"{API_URL}/{endpoint}",
-            headers={"x-apisports-key": API_KEY},
-            params=params,
-            timeout=TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        payload = response.json()
+        response = _session.get(url, headers=headers, params=params, timeout=25)
     except requests.RequestException as exc:
-        raise HTTPException(status_code=502, detail=f"Football data provider request failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Data provider connection error: {exc}")
+    if response.status_code >= 400:
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text[:500]
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "provider_status": response.status_code,
+                "provider_error": body,
+            },
+        )
+    try:
+        data = response.json()
     except ValueError:
-        raise HTTPException(status_code=502, detail="Football data provider returned invalid JSON.")
-
-    errors = payload.get("errors")
-    if errors:
-        raise HTTPException(status_code=502, detail={"provider_errors": errors})
-    return payload
-
-
-def cached_api_get(endpoint: str, params: dict) -> dict:
-    key = endpoint + "|" + repr(sorted(params.items()))
-    now = time.time()
-    cached = _CACHE.get(key)
-    if cached and now - cached["time"] < CACHE_SECONDS:
-        return cached["data"]
-    data = api_get(endpoint, params)
-    _CACHE[key] = {"time": now, "data": data}
+        raise HTTPException(status_code=502, detail="Data provider returned invalid JSON")
+    _cache[key] = data
+    _cache_expiry[key] = now + timedelta(seconds=CACHE_SECONDS)
     return data
+
+
+def fd_get(path: str, params: Optional[dict] = None):
+    if not FOOTBALL_DATA_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="FOOTBALL_DATA_TOKEN is missing in Render Environment Variables",
+        )
+    return cached_get(
+        f"{FOOTBALL_DATA_URL}{path}",
+        {"X-Auth-Token": FOOTBALL_DATA_TOKEN},
+        params,
+    )
+
+
+def af_get(path: str, params: Optional[dict] = None):
+    if not API_FOOTBALL_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="API_FOOTBALL_KEY is missing in Render Environment Variables",
+        )
+    return cached_get(
+        f"{API_FOOTBALL_URL}{path}",
+        {"x-apisports-key": API_FOOTBALL_KEY},
+        params,
+    )
 
 
 @app.get("/")
 def home():
-    return {"status": "GOAL IQ Backend is running", "version": "2.0"}
-
-
-@app.get("/fixtures")
-def fixtures(match_date: date = Query(default_factory=date.today)):
-    data = cached_api_get("fixtures", {"date": match_date.isoformat()})
-    return data
-
-
-def fixture_goals_for_team(match: dict, team_id: int):
-    teams = match.get("teams") or {}
-    goals = match.get("goals") or {}
-    home = teams.get("home") or {}
-    away = teams.get("away") or {}
-    if home.get("id") == team_id:
-        return goals.get("home"), goals.get("away"), "home"
-    if away.get("id") == team_id:
-        return goals.get("away"), goals.get("home"), "away"
-    return None, None, None
-
-
-def summarize_matches(matches: List[dict], team_id: int) -> dict:
-    valid = []
-    for match in matches:
-        scored, conceded, venue = fixture_goals_for_team(match, team_id)
-        if isinstance(scored, int) and isinstance(conceded, int):
-            valid.append({
-                "scored": scored,
-                "conceded": conceded,
-                "venue": venue,
-                "btts": scored > 0 and conceded > 0,
-                "over_1_5": scored + conceded >= 2,
-            })
-
-    n = len(valid)
-    if not n:
-        return {
-            "sample_size": 0,
-            "goals_scored": 0,
-            "goals_conceded": 0,
-            "scored_in": {"count": 0, "percent": None},
-            "conceded_in": {"count": 0, "percent": None},
-            "btts": {"count": 0, "percent": None},
-            "over_1_5": {"count": 0, "percent": None},
-            "matches": [],
-        }
-
-    def metric(key: str):
-        count = sum(1 for item in valid if item[key])
-        return {"count": count, "percent": round(count * 100 / n, 1)}
-
     return {
-        "sample_size": n,
-        "goals_scored": sum(x["scored"] for x in valid),
-        "goals_conceded": sum(x["conceded"] for x in valid),
-        "average_scored": round(sum(x["scored"] for x in valid) / n, 2),
-        "average_conceded": round(sum(x["conceded"] for x in valid) / n, 2),
-        "scored_in": {
-            "count": sum(1 for x in valid if x["scored"] > 0),
-            "percent": round(sum(1 for x in valid if x["scored"] > 0) * 100 / n, 1),
-        },
-        "conceded_in": {
-            "count": sum(1 for x in valid if x["conceded"] > 0),
-            "percent": round(sum(1 for x in valid if x["conceded"] > 0) * 100 / n, 1),
-        },
-        "btts": metric("btts"),
-        "over_1_5": metric("over_1_5"),
-        "matches": valid,
+        "status": "GOAL IQ Backend is running",
+        "version": "3.0",
+        "football_data_token_configured": bool(FOOTBALL_DATA_TOKEN),
+        "api_football_key_configured": bool(API_FOOTBALL_KEY),
     }
 
 
-def select_last(matches: List[dict], team_id: int, venue: Optional[str] = None, limit: int = 10):
-    # API-Football normally returns newest fixtures first; sort defensively by date.
-    ordered = sorted(
-        matches,
-        key=lambda m: (m.get("fixture") or {}).get("date") or "",
-        reverse=True,
+@app.get("/competitions")
+def competitions():
+    """Show the ten selected competitions; actual access depends on provider coverage."""
+    return {"count": len(FREE_COMPETITIONS), "competitions": FREE_COMPETITIONS}
+
+
+@app.get("/fd/fixtures")
+def football_data_fixtures(
+    match_date: date = Query(default_factory=date.today, alias="date"),
+):
+    """Fixtures from football-data.org for subscribed/free-tier competitions."""
+    data = fd_get("/matches", {"date": match_date.isoformat()})
+    matches = []
+    for item in data.get("matches", []):
+        home = item.get("homeTeam") or {}
+        away = item.get("awayTeam") or {}
+        comp = item.get("competition") or {}
+        score = item.get("score") or {}
+        full_time = score.get("fullTime") or {}
+        matches.append({
+            "match_id": item.get("id"),
+            "date_utc": item.get("utcDate"),
+            "status": item.get("status"),
+            "competition_code": comp.get("code"),
+            "competition": comp.get("name"),
+            "home_team": home.get("name"),
+            "away_team": away.get("name"),
+            "home_team_id": home.get("id"),
+            "away_team_id": away.get("id"),
+            "home_goals": full_time.get("home"),
+            "away_goals": full_time.get("away"),
+        })
+    return {
+        "provider": "football-data.org",
+        "date": match_date.isoformat(),
+        "results": len(matches),
+        "response": matches,
+    }
+
+
+def valid_finished_match(match: dict) -> bool:
+    score = (match.get("score") or {}).get("fullTime") or {}
+    return (
+        match.get("status") == "FINISHED"
+        and isinstance(score.get("home"), int)
+        and isinstance(score.get("away"), int)
     )
+
+
+def summarize_team_matches(matches: List[dict], team_id: int, venue: Optional[str] = None):
     selected = []
-    for match in ordered:
-        _, _, match_venue = fixture_goals_for_team(match, team_id)
-        if venue is None or match_venue == venue:
-            selected.append(match)
-        if len(selected) >= limit:
-            break
-    return selected
+    for match in matches:
+        if not valid_finished_match(match):
+            continue
+        home = match.get("homeTeam") or {}
+        away = match.get("awayTeam") or {}
+        is_home = home.get("id") == team_id
+        is_away = away.get("id") == team_id
+        if not (is_home or is_away):
+            continue
+        if venue == "HOME" and not is_home:
+            continue
+        if venue == "AWAY" and not is_away:
+            continue
+        score = match["score"]["fullTime"]
+        gf = score["home"] if is_home else score["away"]
+        ga = score["away"] if is_home else score["home"]
+        selected.append({
+            "date": match.get("utcDate"),
+            "opponent": (away if is_home else home).get("name"),
+            "venue": "HOME" if is_home else "AWAY",
+            "goals_for": gf,
+            "goals_against": ga,
+            "btts": gf > 0 and ga > 0,
+            "over_1_5": gf + ga > 1,
+        })
+    selected.sort(key=lambda x: x.get("date") or "", reverse=True)
+    selected = selected[:10]
+    n = len(selected)
+    btts = sum(1 for m in selected if m["btts"])
+    over = sum(1 for m in selected if m["over_1_5"])
+    gf_total = sum(m["goals_for"] for m in selected)
+    ga_total = sum(m["goals_against"] for m in selected)
+
+    def pct(value):
+        return round((value / n) * 100, 1) if n else None
+
+    return {
+        "sample_size": n,
+        "matches": selected,
+        "goals_scored_total": gf_total,
+        "goals_conceded_total": ga_total,
+        "average_goals_scored": round(gf_total / n, 2) if n else None,
+        "average_goals_conceded": round(ga_total / n, 2) if n else None,
+        "btts_yes": {"count": btts, "percentage": pct(btts)},
+        "over_1_5": {"count": over, "percentage": pct(over)},
+    }
+
+
+@app.get("/fd/research/{match_id}")
+def football_data_research(match_id: int):
+    """
+    Research one football-data.org match using only finished matches
+    from the same competition and season. Historical percentages only.
+    """
+    match_data = fd_get(f"/matches/{match_id}")
+    match = match_data
+    competition = match.get("competition") or {}
+    season = match.get("season") or {}
+    home = match.get("homeTeam") or {}
+    away = match.get("awayTeam") or {}
+    comp_code = competition.get("code")
+    home_id = home.get("id")
+    away_id = away.get("id")
+    kickoff = match.get("utcDate")
+
+    if not comp_code or not home_id or not away_id or not kickoff:
+        raise HTTPException(status_code=502, detail="Match response is missing required fields")
+
+    try:
+        match_day = datetime.fromisoformat(kickoff.replace("Z", "+00:00")).date()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Could not read match date")
+
+    season_start = season.get("startDate") or f"{match_day.year}-01-01"
+    # Exclude the target match day and every future/unplayed fixture.
+    previous_day = match_day - timedelta(days=1)
+    history_data = fd_get(
+        f"/competitions/{comp_code}/matches",
+        {
+            "dateFrom": season_start,
+            "dateTo": previous_day.isoformat(),
+            "status": "FINISHED",
+            "limit": 500,
+        },
+    )
+    history = history_data.get("matches", [])
+    home_all = summarize_team_matches(history, home_id)
+    away_all = summarize_team_matches(history, away_id)
+    home_at_home = summarize_team_matches(history, home_id, "HOME")
+    away_away = summarize_team_matches(history, away_id, "AWAY")
+
+    h2h = []
+    for old in history:
+        old_home = (old.get("homeTeam") or {}).get("id")
+        old_away = (old.get("awayTeam") or {}).get("id")
+        if {old_home, old_away} == {home_id, away_id} and valid_finished_match(old):
+            sc = old["score"]["fullTime"]
+            h2h.append({
+                "date": old.get("utcDate"),
+                "home_team": (old.get("homeTeam") or {}).get("name"),
+                "away_team": (old.get("awayTeam") or {}).get("name"),
+                "score": f'{sc["home"]}-{sc["away"]}',
+            })
+    h2h.sort(key=lambda x: x.get("date") or "", reverse=True)
+    h2h = h2h[:10]
+
+    sufficient = (
+        home_all["sample_size"] >= 5
+        and away_all["sample_size"] >= 5
+        and home_at_home["sample_size"] >= 3
+        and away_away["sample_size"] >= 3
+    )
+
+    return {
+        "provider": "football-data.org",
+        "match": {
+            "match_id": match_id,
+            "competition": competition.get("name"),
+            "competition_code": comp_code,
+            "season_start": season.get("startDate"),
+            "season_end": season.get("endDate"),
+            "date_utc": kickoff,
+            "status": match.get("status"),
+            "home_team": home.get("name"),
+            "away_team": away.get("name"),
+        },
+        "research_scope": "Same competition and same season; finished matches before target match date only.",
+        "home_team_recent_10": home_all,
+        "away_team_recent_10": away_all,
+        "home_team_home_only": home_at_home,
+        "away_team_away_only": away_away,
+        "head_to_head_last_10": h2h,
+        "data_quality": {
+            "sufficient_for_historical_review": sufficient,
+            "minimum_requirements": {
+                "each_team_recent_matches": 5,
+                "home_team_home_matches": 3,
+                "away_team_away_matches": 3,
+            },
+        },
+        "predictions": {
+            "btts_yes": {
+                "estimated_probability_percent": None,
+                "minimum_threshold_percent": 80,
+                "decision": "NO PICK",
+                "reason": "No calibrated and backtested probability model is deployed.",
+            },
+            "over_1_5": {
+                "estimated_probability_percent": None,
+                "minimum_threshold_percent": 80,
+                "decision": "NO PICK",
+                "reason": "No calibrated and backtested probability model is deployed.",
+            },
+        },
+        "warning": "Historical frequencies are not future probabilities. No pick is generated from historical percentages alone.",
+    }
+
+
+# Keep the existing API-Football endpoints working for compatibility with the current app.
+@app.get("/fixtures")
+def api_football_fixtures(
+    match_date: date = Query(default_factory=date.today),
+):
+    data = af_get("/fixtures", {"date": match_date.isoformat()})
+    return data
 
 
 @app.get("/research/{fixture_id}")
-def research_fixture(fixture_id: int):
-    """
-    Transparent match research.
-    Percentages returned here are historical frequencies, NOT calibrated future probabilities.
-    The 80% prediction gate remains closed until a validated probability model is deployed.
-    """
-    fixture_payload = cached_api_get("fixtures", {"id": fixture_id})
-    fixture_rows = fixture_payload.get("response") or []
-    if not fixture_rows:
-        raise HTTPException(status_code=404, detail="Fixture not found.")
-
-    fixture = fixture_rows[0]
+def api_football_research(fixture_id: int):
+    fixture_data = af_get("/fixtures", {"id": fixture_id})
+    fixtures = fixture_data.get("response", [])
+    if not fixtures:
+        raise HTTPException(status_code=404, detail="Fixture not found")
+    fixture = fixtures[0]
     league = fixture.get("league") or {}
     teams = fixture.get("teams") or {}
     home = teams.get("home") or {}
@@ -172,89 +349,102 @@ def research_fixture(fixture_id: int):
     season = league.get("season")
     home_id = home.get("id")
     away_id = away.get("id")
-
     if not all([league_id, season, home_id, away_id]):
-        raise HTTPException(status_code=422, detail="Fixture is missing league, season, or team identifiers.")
+        raise HTTPException(status_code=502, detail="Fixture is missing league/team identifiers")
 
-    # One recent-results request per team in the same league and season.
-    home_payload = cached_api_get(
-        "fixtures",
-        {"team": home_id, "league": league_id, "season": season, "last": 20},
-    )
-    away_payload = cached_api_get(
-        "fixtures",
-        {"team": away_id, "league": league_id, "season": season, "last": 20},
-    )
-    home_rows = home_payload.get("response") or []
-    away_rows = away_payload.get("response") or []
+    def af_team_history(team_id):
+        result = af_get(
+            "/fixtures",
+            {
+                "team": team_id,
+                "league": league_id,
+                "season": season,
+                "last": 20,
+            },
+        )
+        finished = []
+        for item in result.get("response", []):
+            goals = item.get("goals") or {}
+            status = (item.get("fixture") or {}).get("status") or {}
+            if (
+                status.get("short") in ["FT", "AET", "PEN"]
+                and isinstance(goals.get("home"), int)
+                and isinstance(goals.get("away"), int)
+            ):
+                finished.append(item)
+        finished.sort(
+            key=lambda x: (x.get("fixture") or {}).get("date") or "",
+            reverse=True,
+        )
+        return finished[:20]
 
-    home_last10 = select_last(home_rows, home_id, limit=10)
-    away_last10 = select_last(away_rows, away_id, limit=10)
-    home_home10 = select_last(home_rows, home_id, venue="home", limit=10)
-    away_away10 = select_last(away_rows, away_id, venue="away", limit=10)
+    def af_summary(items, team_id, venue=None):
+        selected = []
+        for item in items:
+            teams_item = item.get("teams") or {}
+            h = teams_item.get("home") or {}
+            a = teams_item.get("away") or {}
+            is_home = h.get("id") == team_id
+            is_away = a.get("id") == team_id
+            if venue == "HOME" and not is_home:
+                continue
+            if venue == "AWAY" and not is_away:
+                continue
+            if not (is_home or is_away):
+                continue
+            goals = item.get("goals") or {}
+            gf = goals["home"] if is_home else goals["away"]
+            ga = goals["away"] if is_home else goals["home"]
+            selected.append({
+                "date": (item.get("fixture") or {}).get("date"),
+                "opponent": (a if is_home else h).get("name"),
+                "goals_for": gf,
+                "goals_against": ga,
+                "btts": gf > 0 and ga > 0,
+                "over_1_5": gf + ga > 1,
+            })
+        selected.sort(key=lambda x: x.get("date") or "", reverse=True)
+        selected = selected[:10]
+        n = len(selected)
+        btts = sum(1 for x in selected if x["btts"])
+        over = sum(1 for x in selected if x["over_1_5"])
+        return {
+            "sample_size": n,
+            "matches": selected,
+            "btts_yes": {"count": btts, "percentage": round(btts * 100 / n, 1) if n else None},
+            "over_1_5": {"count": over, "percentage": round(over * 100 / n, 1) if n else None},
+        }
 
-    home_summary = summarize_matches(home_last10, home_id)
-    away_summary = summarize_matches(away_last10, away_id)
-    home_at_home = summarize_matches(home_home10, home_id)
-    away_away = summarize_matches(away_away10, away_id)
-
-    # H2H is optional: provider may return no history for some teams.
-    h2h_payload = cached_api_get(
-        "fixtures/headtohead",
-        {"h2h": f"{home_id}-{away_id}", "last": 10},
-    )
-    h2h_rows = h2h_payload.get("response") or []
-    h2h_summary = summarize_matches(h2h_rows, home_id)
-
-    enough_data = (
+    home_history = af_team_history(home_id)
+    away_history = af_team_history(away_id)
+    home_summary = af_summary(home_history, home_id)
+    away_summary = af_summary(away_history, away_id)
+    home_home = af_summary(home_history, home_id, "HOME")
+    away_away = af_summary(away_history, away_id, "AWAY")
+    enough = (
         home_summary["sample_size"] >= 5
         and away_summary["sample_size"] >= 5
-        and home_at_home["sample_size"] >= 3
+        and home_home["sample_size"] >= 3
         and away_away["sample_size"] >= 3
     )
-
     return {
-        "fixture": {
-            "id": fixture_id,
-            "date": (fixture.get("fixture") or {}).get("date"),
+        "provider": "API-Football",
+        "match": {
+            "fixture_id": fixture_id,
             "league": league.get("name"),
-            "country": league.get("country"),
             "season": season,
             "home_team": home.get("name"),
             "away_team": away.get("name"),
+            "status": (fixture.get("fixture") or {}).get("status", {}).get("long"),
         },
-        "research_scope": "Current season, same league only; up to last 10 completed matches. Home/Away splits are separate.",
-        "home_team_research": {
-            "last_10_same_league": home_summary,
-            "home_venue_last_10": home_at_home,
-        },
-        "away_team_research": {
-            "last_10_same_league": away_summary,
-            "away_venue_last_10": away_away,
-        },
-        "head_to_head": {
-            "sample_size": len(h2h_rows),
-            "home_team_view": h2h_summary,
-            "note": "Historical frequency only; small H2H samples should not dominate the analysis.",
-        },
-        "data_quality": {
-            "sufficient_for_initial_research": enough_data,
-            "minimum_requirements": "At least 5 same-league recent matches per team and 3 home/away venue matches.",
-        },
+        "home_team_recent_10": home_summary,
+        "away_team_recent_10": away_summary,
+        "home_team_home_only": home_home,
+        "away_team_away_only": away_away,
+        "data_quality": {"sufficient_for_historical_review": enough},
         "predictions": {
-            "minimum_threshold_percent": 80,
-            "btts_yes": {
-                "historical_frequency_percent": None,
-                "estimated_probability_percent": None,
-                "decision": "NO PICK",
-                "reason": "Research frequencies are not a calibrated prediction probability yet.",
-            },
-            "over_1_5": {
-                "historical_frequency_percent": None,
-                "estimated_probability_percent": None,
-                "decision": "NO PICK",
-                "reason": "Research frequencies are not a calibrated prediction probability yet.",
-            },
+            "btts_yes": {"estimated_probability_percent": None, "minimum_threshold_percent": 80, "decision": "NO PICK"},
+            "over_1_5": {"estimated_probability_percent": None, "minimum_threshold_percent": 80, "decision": "NO PICK"},
         },
-        "important": "Percentages in team research are past-match frequencies, not guarantees or future probabilities. Picks stay disabled until the model is validated against historical results.",
+        "warning": "Historical frequencies are not future probabilities. No pick is generated from historical percentages alone.",
     }
