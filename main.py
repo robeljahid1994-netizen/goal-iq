@@ -1419,9 +1419,11 @@ def open_matchday_research(fixture_key: str):
 # no private APIs, login-only content, or premium endpoints are used.
 PREDICTION_SOURCES = [
     {"key": "tofiko", "name": "Tofiko", "url": "https://tofiko.com/predictions", "markets": ["WIN"], "mode": "PUBLIC_PAGE"},
-    {"key": "squawka", "name": "Squawka Signal", "url": "https://www.squawka.com/us/picks/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
+    # Squawka's current public football-tips page contains match-level picks.
+    {"key": "squawka", "name": "Squawka Signal", "url": "https://www.squawka.com/en/bet/football-tips/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
     {"key": "matchoutlook", "name": "MatchOutlook", "url": "https://www.matchoutlook.com/todays-football-predictions/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
-    {"key": "opta", "name": "Opta Analyst", "url": "https://theanalyst.com/articles/opta-football-predictions", "markets": ["WIN"], "mode": "PUBLIC_PAGE"},
+    # Opta's public page is competition-outcome forecasting, not a daily match-pick feed.
+    {"key": "opta", "name": "Opta Analyst", "url": "https://theanalyst.com/articles/opta-football-predictions", "markets": [], "mode": "CONTEXT_ONLY"},
 ]
 _prediction_page_cache = {}
 _prediction_page_cache_at = {}
@@ -1439,6 +1441,11 @@ def _prediction_page_text(html: str) -> str:
 def _get_prediction_page(source: dict) -> dict:
     key = source["key"]
     now = datetime.now(timezone.utc)
+    if source.get("mode") == "CONTEXT_ONLY":
+        # Do not count competition-level tournament forecasts as match-level picks.
+        return {"key": key, "name": source["name"], "url": source["url"],
+                "status": "CONTEXT_ONLY", "matches_parsed": 0, "error": None,
+                "text": "", "note": "Public Opta page provides competition forecasts, not a verifiable daily fixture-pick feed."}
     if key in _prediction_page_cache and (now - _prediction_page_cache_at.get(key, now)).total_seconds() < 600:
         return _prediction_page_cache[key]
     result = {"key": key, "name": source["name"], "url": source["url"], "status": "UNAVAILABLE", "matches_parsed": 0, "error": None, "text": ""}
@@ -1472,7 +1479,7 @@ def _team_pos(text: str, team: str):
 
 def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
     import re
-    if page.get("status") != "PAGE_REACHABLE":
+    if page.get("status") != "PAGE_REACHABLE" or source.get("mode") != "PUBLIC_PAGE":
         return None
     text = page.get("text", "")
     home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
@@ -1489,7 +1496,7 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
     market, selection, evidence = None, None, None
     if re.search(r"both teams to score|both teams score|\bbtts\b", low):
         market, selection, evidence = "BTTS", "YES", "public page explicitly labels BTTS"
-    elif re.search(r"over\s*1\.5|over 1.5 goals|more than one goal", low):
+    elif re.search(r"over\s*1\.5|over 1\.5 goals|more than one goal|there will be more than one goal", low):
         market, selection, evidence = "OVER_1_5", "OVER 1.5", "public page explicitly labels Over 1.5"
     else:
         # Opta publishes a three-way win-probability line. Use it only when
@@ -1551,7 +1558,10 @@ def prediction_source_status():
     statuses = []
     for source in PREDICTION_SOURCES:
         page = _get_prediction_page(source)
-        statuses.append({k: v for k, v in page.items() if k != "text"})
+        status = {k: v for k, v in page.items() if k != "text"}
+        if source.get("mode") == "CONTEXT_ONLY":
+            status["note"] = page.get("note")
+        statuses.append(status)
     reachable = sum(1 for x in statuses if x["status"] == "PAGE_REACHABLE")
     return {"version": VERSION, "sources": statuses, "selected_source_count": len(PREDICTION_SOURCES),
             "reachable_public_pages": reachable,
@@ -1626,5 +1636,5 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "sources": source_status, "fixture_errors": fixture_errors,
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
-        "warning": "Public HTML may change and some sources cover only selected leagues/markets. A reachable page is not proof of complete feed coverage. Research scores are evidence-ranking scores, not future probabilities."}
+        "warning": "Public HTML may change and some sources cover only selected leagues/markets. Opta Analyst is shown as context-only because its public forecast page is competition-level, not daily match-level. A reachable page is not proof of complete feed coverage. Research scores are evidence-ranking scores, not future probabilities."}
 
