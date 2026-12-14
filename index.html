@@ -1,62 +1,151 @@
+
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#081321">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
 <title>GOAL IQ</title>
 <style>
-:root{color-scheme:dark;--bg:#081321;--panel:#112238;--panel2:#172d46;--muted:#9aacc2;--green:#35d39a;--line:#263d57;--white:#f5f8fc}
-*{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#0b1c30,#07111e 55%);font:15px system-ui,-apple-system,Segoe UI,sans-serif;color:var(--white);min-height:100vh}
-header{padding:24px 18px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}
-.logo{font-size:23px;font-weight:900;letter-spacing:1.5px}.logo span{color:var(--green)}.sub{color:var(--muted);font-size:12px;margin-top:3px}
-.pill{font-size:11px;color:#ffd27a;border:1px solid #806337;border-radius:99px;padding:6px 9px}
-main{max-width:680px;margin:auto;padding:18px 15px 90px}
-.hero{background:linear-gradient(120deg,#12304b,#123a3a);border:1px solid #2d5c65;border-radius:18px;padding:18px;margin-bottom:16px}
-.hero small{color:#b9d5db}.hero strong{display:block;font-size:31px;margin:5px 0}.hero p{margin:0;color:#c0d1dc;font-size:12px;line-height:1.5}
+:root{color-scheme:dark;--bg:#081321;--panel:#112238;--muted:#9aacc2;--green:#35d39a;--line:#263d57;--white:#f5f8fc}
+*{box-sizing:border-box}
+body{margin:0;background:linear-gradient(180deg,#0b1c30,#07111e);font:15px system-ui;color:var(--white);min-height:100vh}
+header{padding:22px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
+.logo{font-size:23px;font-weight:900;letter-spacing:1.5px}
+.logo span{color:var(--green)}
+.sub,.muted{color:var(--muted);font-size:12px}
+.pill{font-size:11px;color:var(--green);border:1px solid #28775d;border-radius:99px;padding:6px 9px}
+main{max-width:680px;margin:auto;padding:18px 15px 60px}
+.hero,.card,.stat{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;margin-bottom:12px}
+.hero{background:linear-gradient(120deg,#12304b,#123a3a)}
+.hero strong{display:block;font-size:30px;margin:5px 0}
+.hero p,.note{font-size:12px;color:var(--muted);line-height:1.5}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
-.stat,.card,.section{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:14px}
-.stat label{display:block;color:var(--muted);font-size:11px}.stat b{display:block;font-size:21px;margin-top:5px}
-.section-title{display:flex;justify-content:space-between;align-items:center;margin:20px 2px 10px;font-weight:750}.section-title small{color:var(--muted);font-weight:400}
-.filters{display:flex;gap:8px;overflow:auto;margin-bottom:12px}
-button{border:1px solid var(--line);background:var(--panel2);color:var(--white);padding:9px 12px;border-radius:99px;font-weight:650}
-button.active{background:var(--green);color:#062017;border-color:var(--green)}
-.match{margin-bottom:10px}.league{color:var(--muted);font-size:11px;display:flex;justify-content:space-between}.teams{font-size:16px;font-weight:750;margin:9px 0}.pickrow{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:11px;margin-top:10px}
-.market{color:var(--green);font-size:12px;font-weight:800}.confidence{font-size:14px;font-weight:800}.note{color:var(--muted);font-size:11px;line-height:1.5;margin-top:9px}
-.empty{color:var(--muted);padding:18px;text-align:center}
-nav{position:fixed;bottom:0;left:0;right:0;background:#091625ee;border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:12px 5px calc(12px + env(safe-area-inset-bottom));backdrop-filter:blur(12px)}
-nav button{background:none;border:0;color:var(--muted);font-size:12px}nav button.active{color:var(--green)}
-footer{color:var(--muted);font-size:10px;text-align:center;margin:24px 8px}
+.stat b{display:block;font-size:20px;margin-top:5px}
+.section-title{display:flex;justify-content:space-between;margin:22px 2px 12px;font-weight:750}
+.filters{display:flex;gap:8px;overflow:auto;margin-bottom:14px}
+button{border:1px solid var(--line);background:#172d46;color:white;padding:9px 13px;border-radius:99px;font-weight:650}
+button.active{background:var(--green);color:#062017}
+.league{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px}
+.teams{font-size:16px;font-weight:750;margin:12px 0}
+.status{font-size:11px;color:var(--green);font-weight:800}
+.note{margin-top:10px}
+.empty{text-align:center;padding:25px;color:var(--muted)}
+#message{font-size:12px;color:var(--muted);margin:10px 2px}
+footer{text-align:center;color:var(--muted);font-size:10px;margin:25px}
 </style>
 </head>
 <body>
-<header><div><div class="logo">GOAL <span>IQ</span></div><div class="sub">Football research dashboard</div></div><div class="pill">PROTOTYPE</div></header>
+<header>
+<div><div class="logo">GOAL <span>IQ</span></div><div class="sub">Football research dashboard</div></div>
+<div class="pill">LIVE DATA</div>
+</header>
 <main>
-<section class="hero"><small>DAILY ACCUMULATOR TARGET</small><strong>3.00 <span style="font-size:14px;color:#b8d9d3">decimal odds</span></strong><p>Target only — the app must never add a weak pick just to reach 3.00. No guaranteed wins or accuracy.</p></section>
-<div class="stats"><div class="stat"><label>ALLOWED MARKETS</label><b>02</b></div><div class="stat"><label>DAILY SCAN TARGET</label><b>20–50</b></div></div>
-<div class="section-title">Today's research <small id="date"></small></div>
-<div class="filters"><button class="active" data-filter="ALL">All</button><button data-filter="BTTS">BTTS Yes</button><button data-filter="OVER">Over 1.5</button></div>
+<section class="hero">
+<small>DAILY ACCUMULATOR TARGET</small>
+<strong>3.00 <span style="font-size:14px">decimal odds</span></strong>
+<p>Target only. Never force a weak prediction. NO PICK is valid.</p>
+</section>
+<div class="stats">
+<div class="stat"><span class="muted">ALLOWED MARKETS</span><b>02</b></div>
+<div class="stat"><span class="muted">DAILY SCAN TARGET</span><b>20–50</b></div>
+</div>
+<div class="section-title">Today's Fixtures <span class="muted" id="date"></span></div>
+<div class="filters">
+<button class="active" data-filter="ALL">All</button>
+<button data-filter="BTTS">BTTS Yes</button>
+<button data-filter="OVER">Over 1.5</button>
+</div>
+<div id="message">Loading fixtures...</div>
 <div id="matches"></div>
-<div class="section-title">Model rules</div>
-<div class="section"><b>NO PICK is a valid result.</b><p class="note">Before a real prediction is published, GOAL IQ must verify recent form, home/away splits, league goal rates, lineups, injuries, odds and data completeness. This preview uses fictional sample cards only.</p></div>
-<footer>Sample interface only • Not live match data • Not betting advice<br>Version 0.1.0</footer>
+<button id="retry">↻ Refresh Matches</button>
+<div class="section-title">Prediction Status</div>
+<div class="card">
+<b>Prediction model: Not ready</b>
+<p class="note">Fixtures are real API data. BTTS and Over 1.5 recommendations will appear only after statistical research, model validation and odds integration.</p>
+</div>
+<footer>GOAL IQ • Live fixture data • No guaranteed results</footer>
 </main>
-<nav><button class="active">⌂<br>Home</button><button onclick="alert('Match research will be added in the next version.')">◎<br>Research</button><button onclick="alert('Verified pick history will be added after live data integration.')">▤<br>History</button><button onclick="alert('Settings will be added later.')">⚙<br>Settings</button></nav>
 <script>
-const sample = [
- {league:"SAMPLE LEAGUE • DEMO ONLY",time:"18:00",home:"North City",away:"Riverside FC",market:"OVER",label:"OVER 1.5 GOALS",confidence:"—",status:"NO LIVE DATA"},
- {league:"SAMPLE LEAGUE • DEMO ONLY",time:"20:30",home:"United Athletic",away:"Harbour Town",market:"BTTS",label:"BTTS — YES",confidence:"—",status:"NO LIVE DATA"},
-];
-document.getElementById('date').textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium'}).format(new Date());
-function render(filter='ALL'){
- const items=sample.filter(x=>filter==='ALL'||x.market===filter);
- document.getElementById('matches').innerHTML=items.length?items.map(x=>`<article class="card match"><div class="league"><span>${x.league}</span><span>${x.time}</span></div><div class="teams">${x.home} <span style="color:#7890aa">vs</span> ${x.away}</div><div class="pickrow"><span class="market">${x.label}</span><span class="confidence">${x.status}</span></div><div class="note">No probability or odds shown: sample fixture, not a real recommendation.</div></article>`).join(''):'<div class="section empty">No cards in this market.</div>';
+const API="https://goal-iq-5ay7.onrender.com/fixtures";
+let fixtures=[];
+let currentFilter="ALL";
+
+document.getElementById("date").textContent=
+new Intl.DateTimeFormat().format(new Date());
+
+function statusName(s){
+const names={NS:"UPCOMING",LIVE:"LIVE",1H:"LIVE",HT:"HALF TIME",2H:"LIVE",ET:"EXTRA TIME",P:"PENALTIES",FT:"FINISHED",AET:"FINISHED",PEN:"FINISHED",PST:"POSTPONED",CANC:"CANCELLED"};
+return names[s]||s||"UNKNOWN";
 }
-document.querySelectorAll('[data-filter]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-filter]').forEach(x=>x.classList.remove('active'));b.classList.add('active');render(b.dataset.filter)}));
+
+function render(){
+const list=fixtures.filter(f=>{
+if(currentFilter==="ALL")return true;
+return false;
+});
+const box=document.getElementById("matches");
+
+if(!list.length){
+box.innerHTML='<div class="card empty">No fixtures available for this filter.</div>';
+return;
+}
+
+box.innerHTML=list.map(f=>{
+const home=f.teams?.home?.name||"Home";
+const away=f.teams?.away?.name||"Away";
+const league=f.league?.name||"Football";
+const country=f.league?.country||"";
+const st=f.fixture?.status?.short||"";
+const d=f.fixture?.date?new Date(f.fixture.date):null;
+const time=d?d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",timeZone:"Asia/Dhaka"}):"Time N/A";
+const goals=(f.goals?.home!=null)?`${f.goals.home} - ${f.goals.away}`:"VS";
+
+return `<article class="card">
+<div class="league"><span>${league} • ${country}</span><span>${time} BD</span></div>
+<div class="teams">${home} <span class="muted">vs</span> ${away}</div>
+<div class="league"><span>Score: ${goals}</span><span class="status">${statusName(st)}</span></div>
+<div class="note">Fixture data only • Prediction not available yet</div>
+</article>`;
+}).join("");
+}
+
+async function loadFixtures(){
+const msg=document.getElementById("message");
+const box=document.getElementById("matches");
+msg.textContent="Connecting to football API...";
+box.innerHTML="";
+
+try{
+const res=await fetch(API);
+if(!res.ok)throw new Error("Server error: "+res.status);
+const data=await res.json();
+if(data.errors && Object.keys(data.errors).length)throw new Error("Football API returned an error");
+fixtures=data.response||[];
+msg.textContent=`${fixtures.length} fixtures received from API`;
 render();
-if('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js').catch(()=>{});
+}catch(e){
+msg.textContent="Could not load fixtures: "+e.message;
+box.innerHTML='<div class="card empty">Please check your connection and try again.</div>';
+}
+}
+
+document.querySelectorAll("[data-filter]").forEach(b=>{
+b.addEventListener("click",()=>{
+document.querySelectorAll("[data-filter]").forEach(x=>x.classList.remove("active"));
+b.classList.add("active");
+currentFilter=b.dataset.filter;
+render();
+});
+});
+
+document.getElementById("retry").addEventListener("click",loadFixtures);
+loadFixtures();
+if("serviceWorker" in navigator && location.protocol.startsWith("http")){
+navigator.serviceWorker.register("./sw.js").catch(()=>{});
+}
 </script>
-</body></html>
+</body>
+</html>
