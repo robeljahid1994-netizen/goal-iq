@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(
     title="GOAL IQ API",
-    version="3.2",
+    version="3.3",
     description=(
         "GOAL IQ research and experimental backtesting API. Historical "
         "frequencies are not calibrated future probabilities. The 80% "
@@ -257,7 +257,7 @@ def event_probability(
 def home():
     return {
         "status": "GOAL IQ Backend is running",
-        "version": "3.2",
+        "version": "3.3",
         "football_data_token_configured": bool(FOOTBALL_DATA_TOKEN),
         "api_football_key_configured": bool(API_FOOTBALL_KEY),
     }
@@ -548,6 +548,84 @@ def football_data_backtest(
             "Provider plan coverage, season-start assumptions, and the 500-match "
             "provider limit can restrict the dataset. Do not use this output as "
             "a guarantee or as proof of profitable betting performance."
+        ),
+    }
+
+
+@app.get("/fd/backtest/multi")
+def football_data_multi_backtest(
+    date_from: date = Query(..., alias="dateFrom"),
+    date_to: date = Query(..., alias="dateTo"),
+    threshold: int = Query(80, ge=50, le=100),
+    competitions: str = Query("PL,PD,BL1,FL1,SA", min_length=2, max_length=80),
+):
+    """Run the same experimental rolling backtest across selected leagues.
+
+    Each competition is isolated: a provider/coverage failure in one league
+    is reported without hiding successful results from the others.
+    """
+    if date_from > date_to:
+        raise HTTPException(status_code=400, detail="dateFrom must be on or before dateTo")
+    if (date_to - date_from).days > 370:
+        raise HTTPException(status_code=400, detail="Choose a date range of 370 days or less")
+
+    requested = []
+    for raw_code in competitions.split(","):
+        code = raw_code.strip().upper()
+        if code and code not in requested:
+            requested.append(code)
+    if not requested:
+        raise HTTPException(status_code=400, detail="Provide at least one competition code")
+    if len(requested) > 8:
+        raise HTTPException(status_code=400, detail="A maximum of 8 competitions can be tested per request")
+
+    results = []
+    for code in requested:
+        try:
+            report = football_data_backtest(code, date_from, date_to, threshold)
+            results.append({"competition": code, "status": "ok", "report": report})
+        except HTTPException as exc:
+            results.append({
+                "competition": code,
+                "status": "unavailable",
+                "http_status": exc.status_code,
+                "error": exc.detail,
+            })
+
+    successful = [item["report"] for item in results if item["status"] == "ok"]
+    def combine_market(market_key):
+        reports = [report[market_key] for report in successful]
+        tested = sum(item["matches_tested"] for item in reports)
+        picks = sum(item["qualifying_picks"] for item in reports)
+        hits = sum(item["hits"] for item in reports)
+        misses = sum(item["misses"] for item in reports)
+        return {
+            "matches_tested": tested,
+            "qualifying_picks": picks,
+            "coverage_percent": round(picks * 100 / tested, 1) if tested else None,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate_percent": round(hits * 100 / picks, 1) if picks else None,
+            "threshold_percent": threshold,
+            "note": "Pooled experimental historical results; leagues are also reported separately. Not a calibrated future probability."
+        }
+
+    return {
+        "provider": "football-data.org",
+        "date_from": date_from.isoformat(),
+        "date_to": date_to.isoformat(),
+        "threshold_percent": threshold,
+        "requested_competitions": requested,
+        "successful_competitions": len(successful),
+        "unavailable_competitions": len(results) - len(successful),
+        "by_competition": results,
+        "combined_summary": {
+            "btts_yes": combine_market("btts_yes"),
+            "over_1_5": combine_market("over_1_5"),
+        },
+        "warning": (
+            "Experimental historical-frequency baseline only. Pooled league results can hide differences between leagues. "
+            "Historical frequencies are not calibrated future probabilities; no betting pick is generated."
         ),
     }
 
