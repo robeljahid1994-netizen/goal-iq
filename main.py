@@ -1,4 +1,7 @@
 import os
+import csv
+import io
+import base64
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -6,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1216,4 +1219,198 @@ def sportmonks_research(fixture_id: int):
         },
         "data_quality": {"home_matches": len(home_rows), "away_matches": len(away_rows), "home_corner_matches": home_summary["corners_sample_size"], "away_corner_matches": away_summary["corners_sample_size"], "sufficient_for_five_match_review": len(home_rows) == 5 and len(away_rows) == 5},
         "warning": "Historical sample frequencies only. They are not calibrated future probabilities or guaranteed betting picks. Missing corner statistics are excluded from corner denominators, never treated as zero.",
+    }
+
+
+# Open Matchday CSV integration (free, no API key). Data is refreshed upstream daily.
+# Source terms: informational/non-commercial use with attribution; see repository README.
+OPEN_MATCHDAY_BASE = "https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data"
+OPEN_MATCHDAY_LEAGUES = {
+    "brazil-serie-a": {"name": "Brazilian Serie A", "folder": "BRA_1_serie-a", "country": "Brazil"},
+    "norway-eliteserien": {"name": "Norway Eliteserien", "folder": "NOR_1_eliteserien", "country": "Norway"},
+    "la-liga": {"name": "La Liga", "folder": "ESP_1_la-liga", "country": "Spain"},
+    "ligue-1": {"name": "Ligue 1", "folder": "FRA_1_ligue-1", "country": "France"},
+    "national-league": {"name": "National League", "folder": "ENG_5_national-league", "country": "England"},
+    "conference-league": {"name": "UEFA Conference League", "folder": "UEFA_1_conference-league", "country": "Europe"},
+}
+_om_csv_cache: Dict[str, Any] = {}
+_om_csv_expiry: Dict[str, datetime] = {}
+OM_CACHE_SECONDS = 900
+
+
+def _om_read_csv(league_key: str, file_kind: str):
+    league = OPEN_MATCHDAY_LEAGUES.get(league_key)
+    if not league:
+        raise HTTPException(status_code=404, detail="Unknown Open Matchday competition")
+    if file_kind not in ("fixtures", "results"):
+        raise HTTPException(status_code=400, detail="Invalid Open Matchday file type")
+    url = f"{OPEN_MATCHDAY_BASE}/{league['folder']}/{file_kind}_2627.csv"
+    now = datetime.now(timezone.utc)
+    if url in _om_csv_cache and _om_csv_expiry.get(url, now) > now:
+        return _om_csv_cache[url]
+    try:
+        response = _session.get(url, timeout=25)
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Open Matchday connection error: {exc}")
+    if response.status_code == 404:
+        raise HTTPException(status_code=404, detail=f"Open Matchday has no {file_kind} file for {league['name']}")
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Open Matchday returned HTTP {response.status_code}")
+    try:
+        rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not parse Open Matchday CSV: {exc}")
+    _om_csv_cache[url] = rows
+    _om_csv_expiry[url] = now + timedelta(seconds=OM_CACHE_SECONDS)
+    return rows
+
+
+def _om_num(value):
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _om_fixture_key(league_key: str, match_date: str, home: str, away: str) -> str:
+    raw = "|".join([league_key, match_date, home, away]).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _om_decode_fixture_key(fixture_key: str):
+    try:
+        padded = fixture_key + "=" * (-len(fixture_key) % 4)
+        parts = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8").split("|", 3)
+        if len(parts) != 4 or parts[0] not in OPEN_MATCHDAY_LEAGUES:
+            raise ValueError("bad fixture key")
+        return parts
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Open Matchday fixture key")
+
+
+def _om_completed_rows(league_key: str):
+    rows = _om_read_csv(league_key, "results")
+    completed = []
+    for row in rows:
+        day = str(row.get("date") or "")[:10]
+        home, away = str(row.get("home") or "").strip(), str(row.get("away") or "").strip()
+        hg, ag = _om_num(row.get("ft_home")), _om_num(row.get("ft_away"))
+        if len(day) == 10 and home and away and hg is not None and ag is not None:
+            completed.append({**row, "date": day, "home": home, "away": away, "ft_home": hg, "ft_away": ag})
+    return completed
+
+
+def _om_team_research(team: str, target_date: str, results: List[dict]):
+    prior = []
+    team_fold = team.casefold()
+    for row in results:
+        if row["date"] >= target_date:
+            continue
+        is_home = row["home"].casefold() == team_fold
+        is_away = row["away"].casefold() == team_fold
+        if not (is_home or is_away):
+            continue
+        gf = row["ft_home"] if is_home else row["ft_away"]
+        ga = row["ft_away"] if is_home else row["ft_home"]
+        cf = _om_num(row.get("home_corners" if is_home else "away_corners"))
+        ca = _om_num(row.get("away_corners" if is_home else "home_corners"))
+        prior.append({
+            "fixture_id": _om_fixture_key("history", row["date"], row["home"], row["away"]),
+            "date": row["date"], "opponent": row["away"] if is_home else row["home"],
+            "venue": "HOME" if is_home else "AWAY", "goals_for": gf, "goals_against": ga,
+            "team_over_1_5": gf >= 2, "at_least_one_team_over_1_5": gf >= 2 or ga >= 2,
+            "corners_for": cf, "corners_against": ca,
+        })
+    prior.sort(key=lambda x: x["date"], reverse=True)
+    matches = prior[:5]
+
+    def metric(values):
+        valid = [v for v in values if v is not None]
+        hits = sum(1 for v in valid if v)
+        return {"count": hits, "sample_size": len(valid), "percentage": round(hits * 100 / len(valid), 1) if valid else None}
+
+    corner_rows = [m for m in matches if m["corners_for"] is not None]
+    corner_for = [m["corners_for"] for m in corner_rows]
+    corner_against = [m["corners_against"] for m in matches if m["corners_against"] is not None]
+    return {
+        "sample_size": len(matches), "matches": matches,
+        "goals_scored_total": sum(m["goals_for"] for m in matches),
+        "goals_conceded_total": sum(m["goals_against"] for m in matches),
+        "team_over_1_5": metric([m["team_over_1_5"] for m in matches]),
+        "at_least_one_team_over_1_5": metric([m["at_least_one_team_over_1_5"] for m in matches]),
+        "corners_sample_size": len(corner_rows),
+        "corners_for_total": sum(corner_for) if corner_for else None,
+        "corners_against_total": sum(corner_against) if corner_against else None,
+        "average_corners_for": round(sum(corner_for) / len(corner_for), 2) if corner_for else None,
+        "average_corners_against": round(sum(corner_against) / len(corner_against), 2) if corner_against else None,
+        "over_3_5": metric([m["corners_for"] >= 4 if m["corners_for"] is not None else None for m in matches]),
+        "over_4_5": metric([m["corners_for"] >= 5 if m["corners_for"] is not None else None for m in matches]),
+        "over_5_5": metric([m["corners_for"] >= 6 if m["corners_for"] is not None else None for m in matches]),
+    }
+
+
+@app.get("/om/status")
+def open_matchday_status():
+    status = []
+    for key, league in OPEN_MATCHDAY_LEAGUES.items():
+        status.append({"key": key, "name": league["name"], "available": True, "provider": "Open Matchday", "corners": "optional"})
+    return {"provider": "Open Matchday", "free": True, "api_key_required": False,
+            "update_cadence": "Upstream dataset is refreshed daily; this API caches CSVs for 15 minutes.",
+            "competitions": status,
+            "license_note": "Informational, non-commercial use with attribution only; review source terms before commercial use.",
+            "source": "https://github.com/oladeeayo/open-matchday"}
+
+
+@app.get("/om/fixtures")
+def open_matchday_fixtures(match_date: _date = Query(default_factory=current_bangladesh_date, alias="date")):
+    day = match_date.isoformat()
+    found = []
+    unavailable = []
+    for key, league in OPEN_MATCHDAY_LEAGUES.items():
+        try:
+            rows = _om_read_csv(key, "fixtures")
+            # Fixtures files contain scheduled games; include matching date only.
+            for row in rows:
+                if str(row.get("date") or "")[:10] != day:
+                    continue
+                home, away = str(row.get("home") or "").strip(), str(row.get("away") or "").strip()
+                if not home or not away:
+                    continue
+                found.append({"id": _om_fixture_key(key, day, home, away), "date": day, "kickoff_time": str(row.get("time") or "").strip() or None,
+                              "home_team": home, "away_team": away, "competition": league["name"],
+                              "status": "SCHEDULED", "home_goals": None, "away_goals": None,
+                              "provider": "Open Matchday", "league_key": key})
+        except HTTPException as exc:
+            unavailable.append({"competition": league["name"], "reason": str(exc.detail)})
+    return {"provider": "Open Matchday", "date": day, "results": len(found), "response": found,
+            "unavailable": unavailable, "note": "Fixtures refresh with the upstream daily CSV build."}
+
+
+@app.get("/om/research/{fixture_key}")
+def open_matchday_research(fixture_key: str):
+    league_key, target_date, home, away = _om_decode_fixture_key(fixture_key)
+    results = _om_completed_rows(league_key)
+    home_summary = _om_team_research(home, target_date, results)
+    away_summary = _om_team_research(away, target_date, results)
+    sufficient = home_summary["sample_size"] == 5 and away_summary["sample_size"] == 5
+    return {
+        "provider": "Open Matchday", "fixture_id": fixture_key,
+        "match": {"competition": OPEN_MATCHDAY_LEAGUES[league_key]["name"], "date": target_date, "home_team": home, "away_team": away},
+        "research_scope": "Each team's five most recent completed matches in this same competition, strictly before the fixture date. Other competitions are excluded.",
+        "home_team_last_5": home_summary, "away_team_last_5": away_summary,
+        "combined_goal_signal": {"matches_with_at_least_one_team_scoring_2_plus": home_summary["at_least_one_team_over_1_5"]["count"],
+                                 "sample_size": home_summary["at_least_one_team_over_1_5"]["sample_size"],
+                                 "note": "This is the home team's own prior-match sample; the away team's sample is reported separately."},
+        "markets": {
+            "at_least_one_team_over_1_5": {"decision": "RESEARCH ONLY", "home_team_recent_5": home_summary["at_least_one_team_over_1_5"], "away_team_recent_5": away_summary["at_least_one_team_over_1_5"]},
+            "team_wise_over_corners": {"thresholds": ["Over 3.5", "Over 4.5", "Over 5.5"],
+                "home_team": {"average_for": home_summary["average_corners_for"], "average_against": home_summary["average_corners_against"], "over_3_5": home_summary["over_3_5"], "over_4_5": home_summary["over_4_5"], "over_5_5": home_summary["over_5_5"], "sample_size": home_summary["corners_sample_size"]},
+                "away_team": {"average_for": away_summary["average_corners_for"], "average_against": away_summary["average_corners_against"], "over_3_5": away_summary["over_3_5"], "over_4_5": away_summary["over_4_5"], "over_5_5": away_summary["over_5_5"], "sample_size": away_summary["corners_sample_size"]}},
+        },
+        "data_quality": {"home_matches": home_summary["sample_size"], "away_matches": away_summary["sample_size"],
+                         "home_corner_matches": home_summary["corners_sample_size"], "away_corner_matches": away_summary["corners_sample_size"],
+                         "sufficient_for_five_match_review": sufficient},
+        "warning": "Historical sample frequencies only, not calibrated future probabilities. Corner fields that are blank are MISSING and excluded from corner denominators, never treated as zero. The source dataset is refreshed daily but may have coverage gaps.",
     }
