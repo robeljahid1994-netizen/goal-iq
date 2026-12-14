@@ -6,9 +6,16 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "3.5.1"
+VERSION = "4.0.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
+BANGLADESH_TZ = timezone(timedelta(hours=6))
+
+
+def current_bangladesh_date() -> date:
+    """Return today's date in Bangladesh time (UTC+6)."""
+    return datetime.now(BANGLADESH_TZ).date()
+
 
 app = FastAPI(
     title="GOAL IQ API",
@@ -50,6 +57,10 @@ MARKETS = {
     "home_team_over_1_5": "Home Team Over 1.5",
     "away_team_over_1_5": "Away Team Over 1.5",
     "at_least_one_team_over_1_5": "At Least One Team Over 1.5",
+}
+ACTIVE_MARKETS = {
+    "at_least_one_team_over_1_5": "At Least One Team Over 1.5",
+    "team_wise_over_corners": "Team-wise Over Corners",
 }
 THRESHOLDS = (80, 85, 90)
 
@@ -418,11 +429,11 @@ def validate_2026_27_range(date_from: date, date_to: date):
         raise HTTPException(
             status_code=400,
             detail=(
-                "GOAL IQ v3.5.1 backtest is restricted to the "
+                "GOAL IQ v3.6.0 backtest is restricted to the "
                 "2026-27 season (2026-07-01 through 2027-06-30)."
             ),
         )
-    if date_to > date.today():
+    if date_to > current_bangladesh_date():
         raise HTTPException(
             status_code=400,
             detail="dateTo cannot be in the future. Use finished matches only.",
@@ -437,7 +448,9 @@ def build_backtest(code: str, date_from: date, date_to: date):
         f"/competitions/{code}/matches",
         {
             "dateFrom": SEASON_START.isoformat(),
-            "dateTo": date_to.isoformat(),
+            # football-data.org treats dateTo as an exclusive upper bound.
+            # Add one day so date_to is included by our local inclusive filter.
+            "dateTo": (date_to + timedelta(days=1)).isoformat(),
             "limit": 500,
         },
     )
@@ -574,10 +587,12 @@ def home():
         "status": "GOAL IQ Backend is running",
         "version": VERSION,
         "season": "2026-27",
+        "sportmonks_token_configured": bool(os.getenv("SPORTMONKS_API_TOKEN")),
         "football_data_token_configured": bool(FOOTBALL_DATA_TOKEN),
         "api_football_key_configured": bool(API_FOOTBALL_KEY),
-        "active_markets": MARKETS,
+        "active_markets": ACTIVE_MARKETS,
         "btts_enabled": False,
+        "corner_data_provider": "Sportmonks",
     }
 
 
@@ -592,7 +607,7 @@ def competitions():
 
 @app.get("/fd/fixtures")
 def football_data_fixtures(
-    match_date: date = Query(default_factory=date.today, alias="date"),
+    match_date: date = Query(default_factory=current_bangladesh_date, alias="date"),
 ):
     data = fd_get("/matches", {"date": match_date.isoformat()})
     results = []
@@ -654,7 +669,9 @@ def football_data_research(match_id: int):
         f"/competitions/{code}/matches",
         {
             "dateFrom": history_start,
-            "dateTo": (day - timedelta(days=1)).isoformat(),
+            # dateTo is exclusive; using the match day includes all prior days
+            # while excluding the match day itself.
+            "dateTo": day.isoformat(),
             "status": "FINISHED",
             "limit": 500,
         },
@@ -750,8 +767,8 @@ def football_data_research(match_id: int):
 @app.get("/fd/backtest")
 def football_data_backtest(
     competition_code: str = Query(..., min_length=2, max_length=8),
-    date_from: date = Query(..., alias="dateFrom"),
-    date_to: date = Query(..., alias="dateTo"),
+    date_from: date = Query(default=SEASON_START, alias="dateFrom"),
+    date_to: date = Query(default_factory=current_bangladesh_date, alias="dateTo"),
     threshold: int = Query(80, ge=50, le=100),
 ):
     validate_2026_27_range(date_from, date_to)
@@ -772,8 +789,8 @@ def football_data_backtest(
 
 @app.get("/fd/backtest/multi")
 def football_data_backtest_multi(
-    date_from: date = Query(..., alias="dateFrom"),
-    date_to: date = Query(..., alias="dateTo"),
+    date_from: date = Query(default=SEASON_START, alias="dateFrom"),
+    date_to: date = Query(default_factory=current_bangladesh_date, alias="dateTo"),
     threshold: int = Query(80, ge=50, le=100),
 ):
     validate_2026_27_range(date_from, date_to)
@@ -888,7 +905,7 @@ def football_data_backtest_multi(
 # Backward-compatible API-Football endpoints.
 @app.get("/fixtures")
 def api_football_fixtures(
-    match_date: date = Query(default_factory=date.today),
+    match_date: date = Query(default_factory=current_bangladesh_date),
 ):
     return af_get("/fixtures", {"date": match_date.isoformat()})
 
@@ -921,4 +938,282 @@ def api_football_research(fixture_id: int):
         "warning": (
             "Legacy endpoint; football-data.org research is the active source."
         ),
+    }
+
+
+# GOAL IQ v4 Sportmonks integration addon. Merge this file's contents into main.py.
+# The addon intentionally keeps the existing football-data.org backtest routes intact.
+import os
+from datetime import date as _date, datetime as _datetime, timedelta as _timedelta
+from typing import Any as _Any, Dict as _Dict, List as _List
+
+SPORTMONKS_TOKEN = os.getenv("SPORTMONKS_API_TOKEN")
+SPORTMONKS_URL = "https://api.sportmonks.com/v3/football"
+SPORTMONKS_LEAGUES = [
+    {"name": "Premier League", "aliases": ["premier league", "english premier league"]},
+    {"name": "La Liga", "aliases": ["la liga", "laliga", "primera division"]},
+    {"name": "Serie A", "aliases": ["serie a", "italian serie a"]},
+    {"name": "Bundesliga", "aliases": ["bundesliga"]},
+    {"name": "Ligue 1", "aliases": ["ligue 1", "france ligue 1"]},
+]
+SPORTMONKS_CORNER_TYPE_ID = 34
+SPORTMONKS_FINISHED_STATE_ID = 5
+
+
+def sm_get(path: str, params: _Dict[str, _Any] | None = None):
+    if not SPORTMONKS_TOKEN:
+        raise HTTPException(status_code=503, detail="SPORTMONKS_API_TOKEN is missing in Render Environment Variables")
+    query = dict(params or {})
+    headers = {"Authorization": SPORTMONKS_TOKEN}
+    return cached_get(f"{SPORTMONKS_URL}{path}", headers, query)
+
+
+def _sm_rows(payload):
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    if isinstance(data, dict):
+        return [data]
+    return data if isinstance(data, list) else []
+
+
+def _sm_unwrap(value):
+    if isinstance(value, dict) and "data" in value:
+        return value["data"]
+    return value
+
+
+def _sm_leagues():
+    # Only leagues visible to the connected subscription are returned by Sportmonks.
+    found = []
+    for page in range(1, 6):
+        payload = sm_get("/leagues", {"include": "currentSeason", "per_page": 50, "page": page})
+        found.extend(_sm_rows(payload))
+        pagination = payload.get("pagination") or {}
+        if not pagination.get("has_more"):
+            break
+    normalized = []
+    for wanted in SPORTMONKS_LEAGUES:
+        aliases = [x.casefold() for x in wanted["aliases"]]
+        match = next((x for x in found if str(x.get("name", "")).casefold() in aliases), None)
+        if not match:
+            normalized.append({"name": wanted["name"], "available": False, "reason": "Not visible in the current Sportmonks subscription"})
+            continue
+        season = _sm_unwrap(match.get("currentSeason") or match.get("currentseason")) or {}
+        normalized.append({
+            "name": wanted["name"], "league_id": match.get("id"),
+            "season_id": season.get("id"), "season": season.get("name"),
+            "available": bool(match.get("id") and season.get("id")),
+        })
+    return normalized
+
+
+def _sm_participants(fixture):
+    participants = _sm_unwrap(fixture.get("participants")) or []
+    result = {}
+    for team in participants:
+        meta = team.get("meta") or {}
+        location = str(meta.get("location", "")).lower()
+        if location in ("home", "away"):
+            result[location] = {"id": team.get("id"), "name": team.get("name")}
+    return result
+
+
+def _sm_scores(fixture, participants):
+    scores = _sm_unwrap(fixture.get("scores")) or []
+    goals = {}
+    for item in scores:
+        description = str(item.get("description", "")).upper()
+        if description in ("CURRENT", "2ND_HALF"):
+            score = item.get("score") or {}
+            location = str(score.get("participant", "")).lower()
+            value = score.get("goals")
+            if location in ("home", "away") and isinstance(value, int):
+                goals[location] = value
+    if len(goals) != 2:
+        # Fallback: use the latest score row per participant, ignoring half-time rows.
+        for item in scores:
+            score = item.get("score") or {}
+            location = str(score.get("participant", "")).lower()
+            value = score.get("goals")
+            if location in ("home", "away") and isinstance(value, int):
+                goals[location] = max(goals.get(location, 0), value)
+    return goals if len(goals) == 2 else None
+
+
+def _sm_statistics(fixture):
+    stats = _sm_unwrap(fixture.get("statistics")) or []
+    result = {"home": None, "away": None}
+    participants = _sm_participants(fixture)
+    for stat in stats:
+        if stat.get("type_id") != SPORTMONKS_CORNER_TYPE_ID:
+            continue
+        location = str(stat.get("location", "")).lower()
+        value = (stat.get("data") or {}).get("value")
+        if location not in ("home", "away"):
+            pid = stat.get("participant_id")
+            location = next((side for side, team in participants.items() if team.get("id") == pid), "")
+        try:
+            if location in result and value is not None:
+                result[location] = float(value)
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def _sm_completed(fixture):
+    state_id = fixture.get("state_id")
+    state = _sm_unwrap(fixture.get("state")) or {}
+    state_name = str(state.get("name", "")).lower()
+    return state_id == SPORTMONKS_FINISHED_STATE_ID or state_name in ("full time", "finished", "after extra time", "after penalties")
+
+
+def _sm_fixture_summary(fixture, league_name=""):
+    participants = _sm_participants(fixture)
+    goals = _sm_scores(fixture, participants)
+    return {
+        "id": fixture.get("id"), "date": fixture.get("starting_at"),
+        "home_team": (participants.get("home") or {}).get("name", "Home"),
+        "away_team": (participants.get("away") or {}).get("name", "Away"),
+        "home_team_id": (participants.get("home") or {}).get("id"),
+        "away_team_id": (participants.get("away") or {}).get("id"),
+        "competition": league_name or (( _sm_unwrap(fixture.get("league")) or {}).get("name", "League")),
+        "status": "FINISHED" if _sm_completed(fixture) else str((_sm_unwrap(fixture.get("state")) or {}).get("name", "SCHEDULED")),
+        "home_goals": goals.get("home") if goals else None,
+        "away_goals": goals.get("away") if goals else None,
+    }
+
+
+def _sm_fixtures_for_league(league_id, page=1):
+    return _sm_rows(sm_get("/fixtures", {
+        "filters": f"fixtureLeagues:{league_id};fixtureStates:{SPORTMONKS_FINISHED_STATE_ID}",
+        "include": "participants;scores;statistics",
+        "per_page": 50, "page": page, "order": "desc",
+    }))
+
+
+def _sm_last_five(team_id, kickoff, league_id):
+    target_time = str(kickoff or "")
+    chosen = []
+    # Sportmonks returns the league's completed fixtures newest-first; paginate until the team has 5 pre-match rows.
+    for page in range(1, 9):
+        rows = _sm_fixtures_for_league(league_id, page)
+        if not rows:
+            break
+        for fixture in rows:
+            if not _sm_completed(fixture):
+                continue
+            starting = str(fixture.get("starting_at", ""))
+            if target_time and starting >= target_time:
+                continue
+            sides = _sm_participants(fixture)
+            home = sides.get("home") or {}
+            away = sides.get("away") or {}
+            if home.get("id") != team_id and away.get("id") != team_id:
+                continue
+            goals = _sm_scores(fixture, sides)
+            if not goals:
+                continue
+            is_home = home.get("id") == team_id
+            corners = _sm_statistics(fixture)
+            gf = goals["home"] if is_home else goals["away"]
+            ga = goals["away"] if is_home else goals["home"]
+            cf = corners["home"] if is_home else corners["away"]
+            ca = corners["away"] if is_home else corners["home"]
+            chosen.append({
+                "fixture_id": fixture.get("id"), "date": starting,
+                "opponent": (away if is_home else home).get("name"),
+                "venue": "HOME" if is_home else "AWAY",
+                "goals_for": gf, "goals_against": ga,
+                "team_over_1_5": gf >= 2,
+                "at_least_one_team_over_1_5": gf >= 2 or ga >= 2,
+                "corners_for": cf, "corners_against": ca,
+            })
+        chosen.sort(key=lambda x: x["date"], reverse=True)
+        if len(chosen) >= 5:
+            break
+    return chosen[:5]
+
+
+def _sm_team_summary(matches):
+    def metric(values):
+        valid = [x for x in values if x is not None]
+        return {"count": sum(1 for x in valid if x), "sample_size": len(valid), "percentage": round(sum(1 for x in valid if x) * 100 / len(valid), 1) if valid else None}
+    corner_for = [x["corners_for"] for x in matches if x["corners_for"] is not None]
+    corner_against = [x["corners_against"] for x in matches if x["corners_against"] is not None]
+    corner_matches = [x for x in matches if x["corners_for"] is not None]
+    return {
+        "sample_size": len(matches), "matches": matches,
+        "goals_scored_total": sum(x["goals_for"] for x in matches),
+        "goals_conceded_total": sum(x["goals_against"] for x in matches),
+        "team_over_1_5": metric([x["team_over_1_5"] for x in matches]),
+        "at_least_one_team_over_1_5": metric([x["at_least_one_team_over_1_5"] for x in matches]),
+        "corners_sample_size": len(corner_matches),
+        "corners_for_total": sum(corner_for) if corner_for else None,
+        "corners_against_total": sum(corner_against) if corner_against else None,
+        "average_corners_for": round(sum(corner_for) / len(corner_for), 2) if corner_for else None,
+        "average_corners_against": round(sum(corner_against) / len(corner_against), 2) if corner_against else None,
+        "over_3_5": metric([x["corners_for"] >= 4 if x["corners_for"] is not None else None for x in matches]),
+        "over_4_5": metric([x["corners_for"] >= 5 if x["corners_for"] is not None else None for x in matches]),
+        "over_5_5": metric([x["corners_for"] >= 6 if x["corners_for"] is not None else None for x in matches]),
+    }
+
+
+@app.get("/sm/status")
+def sportmonks_status():
+    leagues = _sm_leagues()
+    return {"provider": "Sportmonks", "token_configured": bool(SPORTMONKS_TOKEN), "leagues": leagues,
+            "corner_statistic_type_id": SPORTMONKS_CORNER_TYPE_ID,
+            "note": "A league is marked available only when it is visible to this subscription and has a current season."}
+
+
+@app.get("/sm/fixtures")
+def sportmonks_fixtures(match_date: _date = Query(default_factory=current_bangladesh_date, alias="date")):
+    leagues = _sm_leagues()
+    available = [x for x in leagues if x.get("available")]
+    if not available:
+        raise HTTPException(status_code=502, detail={"message": "None of the five requested leagues are available in this Sportmonks subscription", "leagues": leagues})
+    ids = ",".join(str(x["league_id"]) for x in available)
+    payload = sm_get(f"/fixtures/date/{match_date.isoformat()}", {
+        "filters": f"fixtureLeagues:{ids}", "include": "participants;league;state;scores",
+        "per_page": 50,
+    })
+    league_names = {x["league_id"]: x["name"] for x in available}
+    fixtures = []
+    for row in _sm_rows(payload):
+        league_id = row.get("league_id")
+        item = _sm_fixture_summary(row, league_names.get(league_id, "League"))
+        if item.get("id"):
+            fixtures.append(item)
+    return {"provider": "Sportmonks", "date": match_date.isoformat(), "results": len(fixtures), "response": fixtures, "league_status": leagues}
+
+
+@app.get("/sm/research/{fixture_id}")
+def sportmonks_research(fixture_id: int):
+    fixture_payload = sm_get(f"/fixtures/{fixture_id}", {"include": "participants;league;season;state;scores"})
+    rows = _sm_rows(fixture_payload)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Fixture not found in Sportmonks")
+    fixture = rows[0]
+    sides = _sm_participants(fixture)
+    home, away = sides.get("home"), sides.get("away")
+    league = _sm_unwrap(fixture.get("league")) or {}
+    if not home or not away or not league.get("id"):
+        raise HTTPException(status_code=502, detail="Fixture is missing team or league data")
+    kickoff = fixture.get("starting_at")
+    home_rows = _sm_last_five(home["id"], kickoff, league["id"])
+    away_rows = _sm_last_five(away["id"], kickoff, league["id"])
+    home_summary = _sm_team_summary(home_rows)
+    away_summary = _sm_team_summary(away_rows)
+    any_two = sum(1 for x in home_rows if x["at_least_one_team_over_1_5"])
+    return {
+        "provider": "Sportmonks", "fixture_id": fixture_id,
+        "match": {"competition": league.get("name"), "date": kickoff, "home_team": home["name"], "away_team": away["name"]},
+        "research_scope": "Each team’s five most recent completed matches in this same domestic league, strictly before this fixture. Cup and continental matches excluded.",
+        "home_team_last_5": home_summary, "away_team_last_5": away_summary,
+        "combined_goal_signal": {"matches_with_at_least_one_team_scoring_2_plus": any_two, "sample_size": len(home_rows), "note": "Home and away teams' recent samples are separate; this combined count is based on the home team's five fixtures only and is shown as context, not a prediction."},
+        "markets": {
+            "at_least_one_team_over_1_5": {"decision": "RESEARCH ONLY", "home_team_recent_5": home_summary["at_least_one_team_over_1_5"], "away_team_recent_5": away_summary["at_least_one_team_over_1_5"]},
+            "team_wise_over_corners": {"thresholds": ["Over 3.5", "Over 4.5", "Over 5.5"], "home_team": {"average_for": home_summary["average_corners_for"], "average_against": home_summary["average_corners_against"], "over_3_5": home_summary["over_3_5"], "over_4_5": home_summary["over_4_5"], "over_5_5": home_summary["over_5_5"], "sample_size": home_summary["corners_sample_size"]}, "away_team": {"average_for": away_summary["average_corners_for"], "average_against": away_summary["average_corners_against"], "over_3_5": away_summary["over_3_5"], "over_4_5": away_summary["over_4_5"], "over_5_5": away_summary["over_5_5"], "sample_size": away_summary["corners_sample_size"]}},
+        },
+        "data_quality": {"home_matches": len(home_rows), "away_matches": len(away_rows), "home_corner_matches": home_summary["corners_sample_size"], "away_corner_matches": away_summary["corners_sample_size"], "sufficient_for_five_match_review": len(home_rows) == 5 and len(away_rows) == 5},
+        "warning": "Historical sample frequencies only. They are not calibrated future probabilities or guaranteed betting picks. Missing corner statistics are excluded from corner denominators, never treated as zero.",
     }
