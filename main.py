@@ -6,9 +6,16 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
+BANGLADESH_TZ = timezone(timedelta(hours=6))
+
+
+def current_bangladesh_date() -> date:
+    """Return today's date in Bangladesh time (UTC+6)."""
+    return datetime.now(BANGLADESH_TZ).date()
+
 
 app = FastAPI(
     title="GOAL IQ API",
@@ -418,11 +425,11 @@ def validate_2026_27_range(date_from: date, date_to: date):
         raise HTTPException(
             status_code=400,
             detail=(
-                "GOAL IQ v3.5.1 backtest is restricted to the "
+                "GOAL IQ v3.6.0 backtest is restricted to the "
                 "2026-27 season (2026-07-01 through 2027-06-30)."
             ),
         )
-    if date_to > date.today():
+    if date_to > current_bangladesh_date():
         raise HTTPException(
             status_code=400,
             detail="dateTo cannot be in the future. Use finished matches only.",
@@ -437,7 +444,9 @@ def build_backtest(code: str, date_from: date, date_to: date):
         f"/competitions/{code}/matches",
         {
             "dateFrom": SEASON_START.isoformat(),
-            "dateTo": date_to.isoformat(),
+            # football-data.org treats dateTo as an exclusive upper bound.
+            # Add one day so date_to is included by our local inclusive filter.
+            "dateTo": (date_to + timedelta(days=1)).isoformat(),
             "limit": 500,
         },
     )
@@ -592,7 +601,7 @@ def competitions():
 
 @app.get("/fd/fixtures")
 def football_data_fixtures(
-    match_date: date = Query(default_factory=date.today, alias="date"),
+    match_date: date = Query(default_factory=current_bangladesh_date, alias="date"),
 ):
     data = fd_get("/matches", {"date": match_date.isoformat()})
     results = []
@@ -654,7 +663,9 @@ def football_data_research(match_id: int):
         f"/competitions/{code}/matches",
         {
             "dateFrom": history_start,
-            "dateTo": (day - timedelta(days=1)).isoformat(),
+            # dateTo is exclusive; using the match day includes all prior days
+            # while excluding the match day itself.
+            "dateTo": day.isoformat(),
             "status": "FINISHED",
             "limit": 500,
         },
@@ -750,8 +761,8 @@ def football_data_research(match_id: int):
 @app.get("/fd/backtest")
 def football_data_backtest(
     competition_code: str = Query(..., min_length=2, max_length=8),
-    date_from: date = Query(..., alias="dateFrom"),
-    date_to: date = Query(..., alias="dateTo"),
+    date_from: date = Query(default=SEASON_START, alias="dateFrom"),
+    date_to: date = Query(default_factory=current_bangladesh_date, alias="dateTo"),
     threshold: int = Query(80, ge=50, le=100),
 ):
     validate_2026_27_range(date_from, date_to)
@@ -772,8 +783,8 @@ def football_data_backtest(
 
 @app.get("/fd/backtest/multi")
 def football_data_backtest_multi(
-    date_from: date = Query(..., alias="dateFrom"),
-    date_to: date = Query(..., alias="dateTo"),
+    date_from: date = Query(default=SEASON_START, alias="dateFrom"),
+    date_to: date = Query(default_factory=current_bangladesh_date, alias="dateTo"),
     threshold: int = Query(80, ge=50, le=100),
 ):
     validate_2026_27_range(date_from, date_to)
@@ -888,7 +899,7 @@ def football_data_backtest_multi(
 # Backward-compatible API-Football endpoints.
 @app.get("/fixtures")
 def api_football_fixtures(
-    match_date: date = Query(default_factory=date.today),
+    match_date: date = Query(default_factory=current_bangladesh_date),
 ):
     return af_get("/fixtures", {"date": match_date.isoformat()})
 
