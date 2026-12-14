@@ -22,3 +22,7 @@
 
 ## সতর্কতা
 85% win rate, সপ্তাহে ৫ দিন জয় বা লাভ নিশ্চিত করা যায় না। 3.00 combined odds-এর জন্য দুর্বল ম্যাচ জোর করে যোগ করা হবে না। Historical testing ছাড়া confidence percentage দেখানো হবে না।
+
+
+## Installability update (V1.1)
+Upload the updated index.html, manifest.webmanifest, sw.js and icon-192.png and icon-512.png to the repository root. Keep the files in the same paths. Then wait for GitHub Pages to deploy and refresh the site.
