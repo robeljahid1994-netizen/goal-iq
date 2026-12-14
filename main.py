@@ -1,9 +1,18 @@
+
 import os
 import requests
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from datetime import date
 
 app = FastAPI(title="GOAL IQ API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 
 API_KEY = os.getenv("API_FOOTBALL_KEY")
 API_URL = "https://v3.football.api-sports.io"
