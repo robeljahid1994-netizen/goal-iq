@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(
     title="GOAL IQ API",
-    version="3.1",
+    version="3.2",
     description=(
         "GOAL IQ research and experimental backtesting API. Historical "
         "frequencies are not calibrated future probabilities. The 80% "
@@ -183,12 +183,20 @@ def summarize_team_matches(
 
 
 def market_report(rows: List[dict], threshold_percent: int):
+    """
+    probability is stored on a 0.0-1.0 scale (e.g. 0.875 = 87.5%).
+    threshold_percent is stored on a 0-100 scale (e.g. 80 = 80%).
+    Convert the probability to percent for threshold comparison.
+    """
     tested = len(rows)
-    selected = [row for row in rows if row["probability"] >= threshold_percent]
+    selected = [
+        row for row in rows
+        if row["probability"] * 100 >= threshold_percent
+    ]
     hits = sum(1 for row in selected if row["actual"] == 1)
     brier = (
         round(
-            sum((row["probability"] / 100 - row["actual"]) ** 2 for row in selected)
+            sum((row["probability"] - row["actual"]) ** 2 for row in selected)
             / len(selected),
             4,
         )
@@ -249,7 +257,7 @@ def event_probability(
 def home():
     return {
         "status": "GOAL IQ Backend is running",
-        "version": "3.1",
+        "version": "3.2",
         "football_data_token_configured": bool(FOOTBALL_DATA_TOKEN),
         "api_football_key_configured": bool(API_FOOTBALL_KEY),
     }
