@@ -448,3 +448,192 @@ def api_football_research(fixture_id: int):
         },
         "warning": "Historical frequencies are not future probabilities. No pick is generated from historical percentages alone.",
     }
+
+@app.get("/fd/backtest")
+def football_data_backtest(
+    competition_code: str = Query(..., min_length=2, max_length=5),
+    date_from: date = Query(..., alias="dateFrom"),
+    date_to: date = Query(..., alias="dateTo"),
+    threshold: float = Query(80, ge=50, le=95),
+):
+    """
+    Rolling historical baseline backtest.
+    Uses only same-competition, same-season matches
+    completed before each target match date.
+    This is experimental, not a calibrated prediction model.
+    """
+
+    if date_to <= date_from:
+        raise HTTPException(400, detail="dateTo must be after dateFrom")
+
+    if (date_to - date_from).days > 365:
+        raise HTTPException(400, detail="Maximum backtest range is 365 days")
+
+    data = fd_get(
+        f"/competitions/{competition_code}/matches",
+        {
+            "dateFrom": date_from.isoformat(),
+            "dateTo": date_to.isoformat(),
+            "status": "FINISHED",
+            "limit": 500,
+        },
+    )
+
+    matches = [
+        m for m in data.get("matches", [])
+        if valid_finished_match(m)
+    ]
+
+    matches.sort(key=lambda m: m.get("utcDate") or "")
+
+    def rate(summary, market):
+        value = (summary.get(market) or {}).get("percentage")
+        return float(value) / 100 if value is not None else None
+
+    def market_report(rows, market, actual_key):
+        valid = [
+            r for r in rows
+            if r["probability"] is not None
+        ]
+
+        if not valid:
+            return {
+                "evaluated_matches": 0,
+                "picks_at_threshold": 0,
+                "correct_picks": 0,
+                "hit_rate_percent": None,
+                "coverage_percent": None,
+                "brier_score": None,
+                "status": "INSUFFICIENT DATA",
+            }
+
+        picks = [
+            r for r in valid
+            if r["probability"] * 100 >= threshold
+        ]
+
+        correct = sum(
+            1 for r in picks
+            if r[actual_key]
+        )
+
+        brier = sum(
+            (r["probability"] - float(r[actual_key])) ** 2
+            for r in valid
+        ) / len(valid)
+
+        return {
+            "evaluated_matches": len(valid),
+            "picks_at_threshold": len(picks),
+            "correct_picks": correct,
+            "hit_rate_percent": (
+                round(correct * 100 / len(picks), 2)
+                if picks else None
+            ),
+            "coverage_percent": round(
+                len(picks) * 100 / len(valid), 2
+            ),
+            "brier_score": round(brier, 4),
+            "average_probability_percent": round(
+                sum(r["probability"] for r in valid)
+                * 100 / len(valid), 2
+            ),
+            "status": "EXPERIMENTAL BASELINE — NOT CALIBRATED",
+        }
+
+    btts_rows = []
+    over_rows = []
+    skipped = 0
+
+    for target in matches:
+        target_date = (target.get("utcDate") or "")[:10]
+
+        if not target_date:
+            skipped += 1
+            continue
+
+        # Exclude the target match day to prevent data leakage.
+        prior = [
+            old for old in matches
+            if (old.get("utcDate") or "")[:10] < target_date
+        ]
+
+        home = target.get("homeTeam") or {}
+        away = target.get("awayTeam") or {}
+        home_id = home.get("id")
+        away_id = away.get("id")
+
+        if not home_id or not away_id:
+            skipped += 1
+            continue
+
+        h_all = summarize_team_matches(prior, home_id)
+        a_all = summarize_team_matches(prior, away_id)
+        h_home = summarize_team_matches(prior, home_id, "HOME")
+        a_away = summarize_team_matches(prior, away_id, "AWAY")
+
+        enough = (
+            h_all["sample_size"] >= 5
+            and a_all["sample_size"] >= 5
+            and h_home["sample_size"] >= 3
+            and a_away["sample_size"] >= 3
+        )
+
+        if not enough:
+            skipped += 1
+            continue
+
+        actual_score = (target.get("score") or {}).get("fullTime")
+        actual_home = actual_score["home"]
+        actual_away = actual_score["away"]
+
+        actual_btts = actual_home > 0 and actual_away > 0
+        actual_over = actual_home + actual_away > 1
+
+        btts_rates = [
+            rate(h_all, "btts_yes"),
+            rate(h_home, "btts_yes"),
+            rate(a_all, "btts_yes"),
+            rate(a_away, "btts_yes"),
+        ]
+
+        over_rates = [
+            rate(h_all, "over_1_5"),
+            rate(h_home, "over_1_5"),
+            rate(a_all, "over_1_5"),
+            rate(a_away, "over_1_5"),
+        ]
+
+        if all(v is not None for v in btts_rates):
+            btts_rows.append({
+                "probability": sum(btts_rates) / 4,
+                "actual": actual_btts,
+            })
+
+        if all(v is not None for v in over_rates):
+            over_rows.append({
+                "probability": sum(over_rates) / 4,
+                "actual": actual_over,
+            })
+
+    return {
+        "provider": "football-data.org",
+        "competition": competition_code,
+        "date_from": date_from.isoformat(),
+        "date_to": date_to.isoformat(),
+        "threshold_percent": threshold,
+        "method": "Rolling same-competition historical baseline",
+        "matches_found": len(matches),
+        "skipped_for_insufficient_history": skipped,
+        "btts_yes": market_report(
+            btts_rows, "btts_yes", "actual"
+        ),
+        "over_1_5": market_report(
+            over_rows, "over_1_5", "actual"
+        ),
+        "warning": (
+            "Experimental historical baseline only. "
+            "Not a calibrated future probability model. "
+            "Same-day matches are excluded to prevent data leakage."
+        ),
+    }
