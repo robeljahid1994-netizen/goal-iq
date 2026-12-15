@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.8.0"
+VERSION = "4.8.1"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1187,6 +1187,8 @@ def sportmonks_fixtures(match_date: _date = Query(default_factory=current_bangla
         if item.get("id"):
             fixtures.append(item)
     return {"provider": "Sportmonks", "date": match_date.isoformat(), "results": len(fixtures), "response": fixtures, "league_status": leagues}
+
+
 @app.get("/sm/research/{fixture_id}")
 def sportmonks_research(fixture_id: int):
     fixture_payload = sm_get(f"/fixtures/{fixture_id}", {"include": "participants;league;season;state;scores"})
@@ -1797,30 +1799,65 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
     return None
 
 def _daily_fixture_candidates(match_date: date):
+    """Load fixture feeds and retain compact diagnostics without guessing fixtures."""
     fixtures = []
     errors = []
-    try:
-        data = sportmonks_fixtures(match_date)
-        fixtures.extend(data.get("response", []))
-    except Exception as exc:
-        errors.append({"provider": "Sportmonks", "error": str(getattr(exc, "detail", exc))[:220]})
-    try:
-        data = open_matchday_fixtures(match_date)
-        fixtures.extend(data.get("response", []))
-    except Exception as exc:
-        errors.append({"provider": "Open Matchday", "error": str(getattr(exc, "detail", exc))[:220]})
-    # Keep the empty-feed condition visible: a reachable prediction page is
-    # not itself a verified fixture feed, so never manufacture fixture dates.
+    providers = []
+    for provider_name, loader in (("Sportmonks", sportmonks_fixtures), ("Open Matchday", open_matchday_fixtures)):
+        try:
+            data = loader(match_date)
+            rows = data.get("response", []) if isinstance(data, dict) else []
+            if not isinstance(rows, list):
+                rows = []
+            fixtures.extend(rows)
+            providers.append({"provider": provider_name, "returned": len(rows),
+                              "sample": [{"date": str(x.get("date", ""))[:10],
+                                          "home_team": x.get("home_team"), "away_team": x.get("away_team"),
+                                          "competition": x.get("competition"), "id": x.get("id")}
+                                         for x in rows[:5] if isinstance(x, dict)]})
+        except Exception as exc:
+            message = str(getattr(exc, "detail", exc))[:220]
+            errors.append({"provider": provider_name, "error": message})
+            providers.append({"provider": provider_name, "returned": 0, "error": message})
     if not fixtures and not errors:
-        errors.append({"provider": "fixture_feeds", "error": "Both fixture providers returned no fixtures for this date; prediction pages are not used to guess fixture dates."})
-    # Deduplicate same fixture from two fixture providers.
+        errors.append({"provider": "fixture_feeds", "error": "Both fixture providers returned no fixtures for this date; no fixture dates are inferred from prediction pages."})
     unique, seen = [], set()
+    invalid_rows = 0
     for f in fixtures:
-        key = (str(f.get("date", ""))[:10], (f.get("home_team") or "").lower(), (f.get("away_team") or "").lower())
+        if not isinstance(f, dict) or not f.get("home_team") or not f.get("away_team"):
+            invalid_rows += 1
+            continue
+        key = (str(f.get("date", ""))[:10], str(f.get("home_team", "")).lower(), str(f.get("away_team", "")).lower())
         if key not in seen:
             seen.add(key)
             unique.append(f)
-    return unique, errors
+    diagnostics = {"provider_counts": providers, "raw_fixture_rows": len(fixtures),
+                   "unique_valid_fixtures": len(unique), "invalid_fixture_rows": invalid_rows,
+                   "fixture_samples": [{"date": str(x.get("date", ""))[:10],
+                                        "home_team": x.get("home_team"), "away_team": x.get("away_team"),
+                                        "competition": x.get("competition"), "provider": x.get("provider"),
+                                        "id": x.get("id")} for x in unique[:10]]}
+    return unique, errors, diagnostics
+
+
+def _tofiko_fixture_link_diagnostic(page: dict, fixture: dict) -> bool:
+    """Check slug/label name matching only; does not fetch or infer a prediction."""
+    from urllib.parse import urlparse
+    home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
+    for link in page.get("fixture_links", []):
+        slug = urlparse(link.get("url", "")).path.rstrip("/").split("/")[-1]
+        sides = slug.split("-vs-")
+        matched = False
+        if len(sides) == 2:
+            left, right = (x.replace("-", " ") for x in sides)
+            matched = ((_team_name_matches(left, home) and _team_name_matches(right, away)) or
+                       (_team_name_matches(right, home) and _team_name_matches(left, away)))
+        if not matched:
+            label = link.get("label", "")
+            matched = bool(label) and _team_pos(label, home) >= 0 and _team_pos(label, away) >= 0
+        if matched:
+            return True
+    return False
 
 
 @app.get("/sources/status")
@@ -1851,7 +1888,16 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
                 "sources": source_status, "fixture_errors": [],
                 "message": "The four selected sources expose current-day public prediction pages, not a verified historical-date feed. No picks are shown for a different date.",
                 "warning": "Public-page predictions are not official API feeds and may have limited competition coverage. Research scores are not future probabilities."}
-    fixtures, fixture_errors = _daily_fixture_candidates(match_date)
+    fixtures, fixture_errors, fixture_diagnostics = _daily_fixture_candidates(match_date)
+    tofiko_page = pages.get("tofiko", {})
+    tofiko_matches = [f for f in fixtures if _tofiko_fixture_link_diagnostic(tofiko_page, f)]
+    fixture_diagnostics["tofiko_fixture_links_available"] = len(tofiko_page.get("fixture_links", []))
+    fixture_diagnostics["tofiko_name_matches"] = len(tofiko_matches)
+    fixture_diagnostics["tofiko_name_match_samples"] = [{"home_team": f.get("home_team"), "away_team": f.get("away_team"),
+                                                          "competition": f.get("competition")} for f in tofiko_matches[:10]]
+    fixture_diagnostics["tofiko_unmatched_fixture_samples"] = [{"home_team": f.get("home_team"), "away_team": f.get("away_team"),
+                                                                  "competition": f.get("competition")} for f in fixtures
+                                                                 if not _tofiko_fixture_link_diagnostic(tofiko_page, f)][:10]
     source_by_key = {s["key"]: s for s in PREDICTION_SOURCES}
     candidates = []
     for fixture in fixtures:
@@ -1911,9 +1957,8 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "target_slots": [{"market": k, "count": v} for k, v in targets.items()],
         "selections": selected, "ready": complete, "reachable_public_pages": sum(1 for x in source_status if x["status"] == "PAGE_REACHABLE"),
         "sources": source_status, "fixture_errors": fixture_errors,
+        "fixture_diagnostics": fixture_diagnostics,
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
         "warning": "GOAL IQ discovers public prediction/news indexes and reads a bounded set of same-site public articles. HTTP 403, unavailable pages, and unreadable articles are reported, never bypassed. Only explicit article predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
-
-
 
