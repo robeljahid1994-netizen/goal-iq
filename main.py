@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.8.1"
+VERSION = "4.9.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1040,8 +1040,6 @@ def _sm_scores(fixture, participants):
             if location in ("home", "away") and isinstance(value, int):
                 goals[location] = max(goals.get(location, 0), value)
     return goals if len(goals) == 2 else None
-
-
 def _sm_statistics(fixture):
     stats = _sm_unwrap(fixture.get("statistics")) or []
     result = {"home": None, "away": None}
@@ -1683,6 +1681,144 @@ def _team_name_matches(left: str, right: str) -> bool:
     return overlap >= 2 and overlap / max(len(a), len(b)) >= 0.60
 
 
+
+def _tofiko_slug_teams(url: str):
+    """Read the two team labels from a public Tofiko match-preview URL slug."""
+    import re
+    from urllib.parse import urlparse
+    slug = urlparse(url).path.rstrip("/").split("/")[-1]
+    sides = slug.split("-vs-")
+    if len(sides) != 2:
+        return "", ""
+    def clean(value):
+        value = value.replace("-", " ").strip()
+        value = re.sub(r"\b(u21|u19|women|w)\b", lambda m: m.group(0).upper(), value, flags=re.I)
+        return " ".join(value.split()).title()
+    return clean(sides[0]), clean(sides[1])
+
+
+def _tofiko_explicit_date(text: str, target_date: date):
+    """Accept only a date explicitly present on the public match page."""
+    import re
+    from datetime import datetime
+    value = text or ""
+    iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", value)
+    if iso:
+        try:
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        except ValueError:
+            pass
+    month_map = {m.lower(): i for i, m in enumerate(
+        ["January","February","March","April","May","June","July","August","September","October","November","December"], 1)}
+    month_pattern = r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    patterns = [
+        rf"\b(\d{{1,2}})\s+{month_pattern}\s+(20\d{{2}})\b",
+        rf"\b{month_pattern}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(20\d{{2}})\b",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, value, re.I)
+        if not m:
+            continue
+        groups = m.groups()
+        if pattern.startswith(r"\b(\d"):
+            day, month, year = int(groups[0]), groups[1], int(groups[2])
+        else:
+            month, day, year = groups[0], int(groups[1]), int(groups[2])
+        key = month[:3].lower()
+        month_num = next((v for k, v in month_map.items() if k[:3] == key), None)
+        if month_num:
+            try:
+                return date(year, month_num, day)
+            except ValueError:
+                pass
+    # Some public match cards omit the year. Accept a day/month only when it
+    # exactly matches the requested date; never infer a different day.
+    no_year = re.search(rf"\b(\d{{1,2}})\s+{month_pattern}\b", value, re.I)
+    if no_year:
+        day, month = int(no_year.group(1)), no_year.group(2)
+        month_num = next((v for k, v in month_map.items() if k[:3] == month[:3].lower()), None)
+        if month_num == target_date.month and day == target_date.day:
+            return target_date
+    return None
+
+
+def _tofiko_native_fixtures(page: dict, match_date: date):
+    """Use Tofiko's own public match-preview pages as the fixture source."""
+    from urllib.parse import urlparse
+    import re
+    fixtures, errors, scanned, dated_out = [], [], 0, 0
+    links_by_league = {}
+    for link in page.get("fixture_links", []):
+        league_url = link.get("league_url", "")
+        links_by_league.setdefault(league_url, [])
+        links_by_league[league_url].append(link)
+
+    # A small, balanced scan per league avoids hammering the public site.
+    # Only pages with an explicit matching date are admitted as fixtures.
+    max_per_league = 8
+    for league_url, links in links_by_league.items():
+        for link in links[:max_per_league]:
+            if scanned >= 160:
+                break
+            scanned += 1
+            url = link.get("url", "")
+            try:
+                html = _public_get(url)
+                text = _prediction_page_text(html)
+                page_date = _tofiko_explicit_date(text, match_date)
+                if page_date != match_date:
+                    dated_out += 1
+                    continue
+                home, away = _tofiko_slug_teams(url)
+                if not home or not away:
+                    continue
+                league_slug = urlparse(league_url).path.rstrip("/").split("/")[-1]
+                competition = " ".join(x.capitalize() for x in league_slug.replace("-", " ").split())
+                fixtures.append({
+                    "date": match_date.isoformat(), "home_team": home, "away_team": away,
+                    "competition": competition, "provider": "Tofiko public website",
+                    "id": url, "source_url": url, "source_text": text,
+                    "source_link_label": link.get("label", "")
+                })
+            except Exception as exc:
+                if len(errors) < 12:
+                    errors.append({"url": url, "error": str(exc)[:180]})
+    unique, seen = [], set()
+    for item in fixtures:
+        key = (item["home_team"].lower(), item["away_team"].lower(), item["date"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique, {
+        "provider": "Tofiko public website", "league_groups": len(links_by_league),
+        "fixture_links_available": len(page.get("fixture_links", [])),
+        "match_pages_scanned": scanned, "matching_date_pages": len(unique),
+        "other_or_unreadable_date_pages": dated_out, "errors": errors
+    }
+
+
+def _tofiko_public_win_pick(fixture: dict):
+    """Extract an explicitly labelled home/draw/away probability from Tofiko text."""
+    import re
+    text = fixture.get("source_text", "")
+    # Tofiko states that public match pages expose home/draw/away probabilities.
+    patterns = [
+        r"home(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%",
+        r"home\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away\s+(\d{1,2}(?:\.\d+)?)\s*%",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, text, re.I)
+        if m:
+            home_p, draw_p, away_p = map(float, m.groups())
+            if all(0 <= x <= 100 for x in (home_p, draw_p, away_p)) and abs(home_p + draw_p + away_p - 100) <= 8:
+                if home_p > max(draw_p, away_p):
+                    return {"market":"WIN","selection":"HOME","model_probability":home_p}
+                if away_p > max(draw_p, home_p):
+                    return {"market":"WIN","selection":"AWAY","model_probability":away_p}
+                return None
+    return None
+
+
 def _tofiko_match_page(source: dict, page: dict, fixture: dict):
     """Find the public Tofiko preview whose home/away sides match the fixture."""
     from urllib.parse import urlparse
@@ -1721,46 +1857,17 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
         return None
 
     if source.get("key") == "tofiko":
-        text, match_url = _tofiko_match_page(source, page, fixture)
-        if not text:
+        pick = _tofiko_public_win_pick(fixture)
+        if not pick:
             return None
-        home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
-
-        # Current public previews vary between formats such as:
-        # "Model backs Arsenal 64%", "Model backs Arsenal to win (64%)",
-        # and "Model backs Arsenal with a 64% chance". Match the named
-        # fixture teams explicitly instead of greedily treating all words
-        # between "backs" and the percentage as the team name.
-        marker = re.search(r"model\s+backs\s+", text, re.I)
-        if not marker:
-            return None
-        tail = text[marker.end():marker.end() + 260]
-        team_hits = []
-        for side, team in (("HOME", home), ("AWAY", away)):
-            tokens = re.findall(r"[a-z0-9]+", _normal_team_name(team))
-            if not tokens:
-                continue
-            team_pattern = r"(?<![a-z0-9])" + r"[^a-z0-9]+".join(re.escape(x) for x in tokens) + r"(?![a-z0-9])"
-            found = re.search(team_pattern, tail, re.I)
-            if found:
-                # The probability must follow the named team and be close to it.
-                prob = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", tail[found.end():found.end() + 110], re.I)
-                if prob:
-                    confidence = float(prob.group(1))
-                    if 0 < confidence <= 100:
-                        team_hits.append((found.start(), side, team, confidence))
-        if not team_hits:
-            return None
-        team_hits.sort(key=lambda item: item[0])
-        _, selection, selected_team, confidence = team_hits[0]
-
-        snippet = re.sub(r"\s+", " ", text)
+        selected_team = fixture.get("home_team") if pick["selection"] == "HOME" else fixture.get("away_team")
         return {
-            "source": source["name"], "source_url": match_url, "market": "WIN",
-            "selection": selection, "selected_team": selected_team,
-            "model_probability": confidence,
-            "evidence": "Tofiko public match preview explicitly names its model-backed team and publishes its probability",
-            "snippet": snippet[:420],
+            "source": source["name"], "source_url": fixture.get("source_url", ""),
+            "market": "WIN", "selection": pick["selection"],
+            "selected_team": selected_team,
+            "model_probability": pick["model_probability"],
+            "evidence": "Tofiko public match page explicitly labels home/draw/away probabilities",
+            "snippet": fixture.get("source_text", "")[:420],
         }
 
     home,away=fixture.get("home_team",""),fixture.get("away_team","")
@@ -1888,16 +1995,19 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
                 "sources": source_status, "fixture_errors": [],
                 "message": "The four selected sources expose current-day public prediction pages, not a verified historical-date feed. No picks are shown for a different date.",
                 "warning": "Public-page predictions are not official API feeds and may have limited competition coverage. Research scores are not future probabilities."}
-    fixtures, fixture_errors, fixture_diagnostics = _daily_fixture_candidates(match_date)
     tofiko_page = pages.get("tofiko", {})
-    tofiko_matches = [f for f in fixtures if _tofiko_fixture_link_diagnostic(tofiko_page, f)]
-    fixture_diagnostics["tofiko_fixture_links_available"] = len(tofiko_page.get("fixture_links", []))
-    fixture_diagnostics["tofiko_name_matches"] = len(tofiko_matches)
-    fixture_diagnostics["tofiko_name_match_samples"] = [{"home_team": f.get("home_team"), "away_team": f.get("away_team"),
-                                                          "competition": f.get("competition")} for f in tofiko_matches[:10]]
-    fixture_diagnostics["tofiko_unmatched_fixture_samples"] = [{"home_team": f.get("home_team"), "away_team": f.get("away_team"),
-                                                                  "competition": f.get("competition")} for f in fixtures
-                                                                 if not _tofiko_fixture_link_diagnostic(tofiko_page, f)][:10]
+    fixtures, tofiko_fixture_diagnostics = _tofiko_native_fixtures(tofiko_page, match_date)
+    fixture_errors = [{"provider": "Tofiko public website", "error": x["error"]}
+                      for x in tofiko_fixture_diagnostics.get("errors", [])]
+    fixture_diagnostics = {
+        "fixture_mode": "WEBSITE_ONLY",
+        "external_fixture_apis_used": False,
+        "primary_fixture_source": "Tofiko public match-preview pages",
+        "tofiko": tofiko_fixture_diagnostics,
+        "fixture_samples": [{"date": f.get("date"), "home_team": f.get("home_team"),
+                             "away_team": f.get("away_team"), "competition": f.get("competition"),
+                             "source_url": f.get("source_url")} for f in fixtures[:10]],
+    }
     source_by_key = {s["key"]: s for s in PREDICTION_SOURCES}
     candidates = []
     for fixture in fixtures:
@@ -1953,12 +2063,14 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
                       "parser_note": pages[s["key"]].get("parser_note")}
                      for s in PREDICTION_SOURCES]
     complete = len(selected) == 5
-    return {"date": match_date.isoformat(), "engine": "GOAL IQ Best Available 5",
+    return {"date": match_date.isoformat(), "engine": "GOAL IQ Best Available 5", "research_mode": "WEBSITE_ONLY",
         "target_slots": [{"market": k, "count": v} for k, v in targets.items()],
         "selections": selected, "ready": complete, "reachable_public_pages": sum(1 for x in source_status if x["status"] == "PAGE_REACHABLE"),
         "sources": source_status, "fixture_errors": fixture_errors,
         "fixture_diagnostics": fixture_diagnostics,
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
-        "warning": "GOAL IQ discovers public prediction/news indexes and reads a bounded set of same-site public articles. HTTP 403, unavailable pages, and unreadable articles are reported, never bypassed. Only explicit article predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
+        "warning": "Daily fixture discovery uses only Tofiko public match-preview pages; Sportmonks and Open Matchday are not used by this engine. Other selected websites contribute only when their public pages/articles are readable. HTTP 403 and access restrictions are never bypassed. Only explicit published predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
+
+
 
