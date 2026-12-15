@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.9.0"
+VERSION = "4.9.1"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1040,6 +1040,8 @@ def _sm_scores(fixture, participants):
             if location in ("home", "away") and isinstance(value, int):
                 goals[location] = max(goals.get(location, 0), value)
     return goals if len(goals) == 2 else None
+
+
 def _sm_statistics(fixture):
     stats = _sm_unwrap(fixture.get("statistics")) or []
     result = {"home": None, "away": None}
@@ -1803,6 +1805,9 @@ def _tofiko_public_win_pick(fixture: dict):
     text = fixture.get("source_text", "")
     # Tofiko states that public match pages expose home/draw/away probabilities.
     patterns = [
+        # Current Tofiko match pages publish the model in home/draw/away order,
+        # e.g. "Our model 31% / 23% / 46%" beneath the three team labels.
+        r"(?:our\s+)?model\s*(?:probabilit(?:y|ies))?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%",
         r"home(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%",
         r"home\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away\s+(\d{1,2}(?:\.\d+)?)\s*%",
     ]
@@ -2071,6 +2076,4 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
         "warning": "Daily fixture discovery uses only Tofiko public match-preview pages; Sportmonks and Open Matchday are not used by this engine. Other selected websites contribute only when their public pages/articles are readable. HTTP 403 and access restrictions are never bypassed. Only explicit published predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
-
-
 
