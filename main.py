@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.4.0"
+VERSION = "4.5.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1415,8 +1415,10 @@ def open_matchday_research(fixture_key: str):
         "warning": "Historical sample frequencies only, not calibrated future probabilities. Corner fields that are blank are MISSING and excluded from corner denominators, never treated as zero. The source dataset is refreshed daily but may have coverage gaps.",
     }
 
-# Public prediction-page adapters. Only publicly readable pages are requested;
-# no private APIs, login-only content, or premium endpoints are used.
+# Public prediction-page adapters. Only public HTML pages are requested.
+# Tofiko's public index links to league pages; league pages link to individual
+# match previews. The adapter follows those public links and reads the 1X2
+# model probabilities shown on each match preview. It does not use private APIs.
 PREDICTION_SOURCES = [
     {"key": "tofiko", "name": "Tofiko", "url": "https://tofiko.com/predictions", "markets": ["WIN"], "mode": "PUBLIC_PAGE"},
     {"key": "squawka", "name": "Squawka Signal", "url": "https://www.squawka.com/en/bet/football-tips/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
@@ -1425,59 +1427,71 @@ PREDICTION_SOURCES = [
 ]
 _prediction_page_cache = {}
 _prediction_page_cache_at = {}
+_tofiko_match_cache = {}
 
 
 def _prediction_page_text(html: str) -> str:
-    """Extract visible text plus public structured JSON embedded in the HTML.
-
-    This does not execute JavaScript or call private endpoints. Some public pages
-    place their article/match data in JSON-LD or hydration state rather than in
-    ordinary HTML text, so preserve those public script payloads as searchable text.
-    """
+    """Extract readable HTML text and useful public JSON payload strings."""
     import json
     import re
     from html import unescape
-
-    chunks = []
-
-    # Ordinary visible HTML text.
-    visible = re.sub(r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", html)
+    pieces = []
+    for match in re.finditer(r"(?is)<(script|style|noscript|svg)\b[^>]*>(.*?)</\1>", html):
+        tag, body = match.group(1).lower(), match.group(2)
+        if tag == "script" and re.search(r'application/ld\+json|application/json|__NEXT_DATA__|__NUXT__|apollo|hydration', match.group(0), re.I):
+            try:
+                obj = json.loads(body.strip())
+                def walk(value):
+                    if isinstance(value, dict):
+                        for v in value.values(): walk(v)
+                    elif isinstance(value, list):
+                        for v in value: walk(v)
+                    elif isinstance(value, (str, int, float)):
+                        pieces.append(str(value))
+                walk(obj)
+            except Exception:
+                pieces.append(re.sub(r"<[^>]+>", " ", body))
+    visible = re.sub(r"(?is)<(script|style|noscript|svg)\b.*?</\1>", " ", html)
     visible = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6])>", " ", visible)
-    chunks.append(unescape(re.sub(r"<[^>]+>", " ", visible)))
+    pieces.insert(0, re.sub(r"<[^>]+>", " ", visible))
+    return " ".join(unescape(" ".join(pieces)).split())
 
-    # Public JSON-LD and common page hydration payloads. Flatten strings only;
-    # avoid treating arbitrary numeric IDs as evidence for a prediction.
-    scripts = re.findall(
-        r"(?is)<script\b([^>]*)>(.*?)</script\s*>", html
+
+def _prediction_links(html: str, base_url: str):
+    """Return same-site public prediction links and their visible anchor text."""
+    import re
+    from html import unescape
+    from urllib.parse import urljoin, urlparse
+    found = []
+    for m in re.finditer(r"(?is)<a\b[^>]*href\s*=\s*([\"\'])(.*?)\1[^>]*>(.*?)</a>", html):
+        href, label = m.group(2), re.sub(r"<[^>]+>", " ", m.group(3))
+        url = urljoin(base_url, unescape(href)).split("#", 1)[0]
+        parsed = urlparse(url)
+        if parsed.netloc.lower() not in ("tofiko.com", "www.tofiko.com"):
+            continue
+        if "/predictions/" not in parsed.path:
+            continue
+        label = " ".join(unescape(label).split())
+        found.append({"url": url, "label": label})
+    # Stable URL deduplication.
+    unique, seen = [], set()
+    for item in found:
+        if item["url"] not in seen:
+            seen.add(item["url"])
+            unique.append(item)
+    return unique
+
+
+def _public_get(url: str):
+    response = _session.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; GOAL-IQ public research reader/1.0)"},
+        timeout=18,
     )
-    for attrs, body in scripts:
-        attr = attrs.lower()
-        if not any(token in attr for token in (
-            "application/ld+json", "__next_data__", "application/json",
-            "__nuxt__", "__apollo_state__", "webpack"
-        )):
-            continue
-        raw = unescape(body).strip()
-        if not raw:
-            continue
-        try:
-            payload = json.loads(raw)
-            stack = [payload]
-            strings = []
-            while stack:
-                item = stack.pop()
-                if isinstance(item, dict):
-                    stack.extend(item.values())
-                elif isinstance(item, list):
-                    stack.extend(item)
-                elif isinstance(item, str):
-                    strings.append(item)
-            chunks.append(" ".join(strings))
-        except Exception:
-            # JSON-LD fragments or framework payloads can be malformed/escaped.
-            chunks.append(re.sub(r"[{}\[\]\"\,:]+", " ", raw))
-
-    return " ".join(unescape(" ".join(chunks)).split())
+    response.raise_for_status()
+    if "text/html" not in response.headers.get("content-type", "text/html").lower():
+        raise ValueError("Source did not return an HTML page")
+    return response.text
 
 
 def _get_prediction_page(source: dict) -> dict:
@@ -1485,19 +1499,57 @@ def _get_prediction_page(source: dict) -> dict:
     now = datetime.now(timezone.utc)
     if key in _prediction_page_cache and (now - _prediction_page_cache_at.get(key, now)).total_seconds() < 600:
         return _prediction_page_cache[key]
-    result = {"key": key, "name": source["name"], "url": source["url"], "status": "UNAVAILABLE", "matches_parsed": 0, "error": None, "text": ""}
+
+    result = {
+        "key": key, "name": source["name"], "url": source["url"],
+        "status": "UNAVAILABLE", "matches_parsed": 0, "error": None,
+        "text": "", "fixture_links": [], "page_text_chars": 0,
+    }
+    if source.get("mode") == "CONTEXT_ONLY":
+        result["status"] = "CONTEXT_ONLY"
+        result["note"] = "Public Opta page is competition-level context, not a daily match-pick feed."
+        _prediction_page_cache[key] = result
+        _prediction_page_cache_at[key] = now
+        return result
+
     try:
-        response = _session.get(source["url"], headers={"User-Agent": "GOAL-IQ public-page reader/1.0 (+https://robeljahid1994-netizen.github.io/goal-iq/)"}, timeout=18)
-        response.raise_for_status()
-        if "text/html" not in response.headers.get("content-type", "text/html").lower():
-            raise ValueError("Source did not return an HTML page")
-        result["text"] = _prediction_page_text(response.text)
+        html = _public_get(source["url"])
+        result["text"] = _prediction_page_text(html)
+        result["status"] = "PAGE_REACHABLE"
+        if key == "tofiko":
+            # The landing page is only an index. Follow its public league links,
+            # then collect each league's public upcoming match-preview links.
+            league_links = [
+                x for x in _prediction_links(html, source["url"])
+                if re.fullmatch(r"/predictions/[a-z0-9-]+/?", __import__("urllib.parse").parse.urlparse(x["url"]).path)
+            ]
+            # Avoid the main index and keep a bounded number of current league pages.
+            for league in league_links[:30]:
+                try:
+                    league_html = _public_get(league["url"])
+                    result["text"] += " " + _prediction_page_text(league_html)
+                    for link in _prediction_links(league_html, league["url"]):
+                        path = __import__("urllib.parse").parse.urlparse(link["url"]).path.rstrip("/")
+                        parts = path.split("/")
+                        # Match previews are /predictions/<league>/<home>-vs-<away>.
+                        if len(parts) >= 4 and "-vs-" in parts[-1]:
+                            result["fixture_links"].append({
+                                "url": link["url"], "label": link["label"],
+                                "league_url": league["url"],
+                            })
+                except Exception:
+                    # A single unavailable league must not discard other public pages.
+                    continue
+            dedup, seen = [], set()
+            for link in result["fixture_links"]:
+                if link["url"] not in seen:
+                    seen.add(link["url"])
+                    dedup.append(link)
+            result["fixture_links"] = dedup
         result["page_text_chars"] = len(result["text"])
-        result["status"] = "CONTEXT_ONLY" if source.get("mode") == "CONTEXT_ONLY" else "PAGE_REACHABLE"
-        if result["status"] == "CONTEXT_ONLY":
-            result["note"] = "Public Opta page is competition-level context, not a verifiable daily fixture-pick feed."
     except Exception as exc:
         result["error"] = str(exc)[:240]
+
     _prediction_page_cache[key] = result
     _prediction_page_cache_at[key] = now
     return result
@@ -1508,27 +1560,81 @@ def _team_pos(text: str, team: str):
     words = [x for x in re.split(r"[^a-z0-9]+", (team or "").lower()) if x]
     if not words:
         return -1
-    # Longest meaningful team-name phrase; avoid matching tiny abbreviations.
     phrase = " ".join(words)
     if len(phrase) < 3:
         return -1
+    return re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text.lower()).start() if re.search(
+        r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text.lower()
+    ) else -1
+
+
+def _normal_team_name(value: str) -> str:
     import re
-    match = re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text.lower())
-    return match.start() if match else -1
+    value = (value or "").lower()
+    value = re.sub(r"\b(fc|cf|afc|sc|club|the)\b", " ", value)
+    return " ".join(re.findall(r"[a-z0-9]+", value))
+
+
+def _tofiko_match_page(source: dict, page: dict, fixture: dict):
+    """Fetch only a public match-preview link that matches both fixture teams."""
+    from urllib.parse import urlparse
+    home = _normal_team_name(fixture.get("home_team", ""))
+    away = _normal_team_name(fixture.get("away_team", ""))
+    for link in page.get("fixture_links", []):
+        label = _normal_team_name(link.get("label", ""))
+        path = _normal_team_name(urlparse(link["url"]).path.split("/")[-1].replace("-vs-", " "))
+        combined = label + " " + path
+        home_tokens = [x for x in home.split() if len(x) > 2]
+        away_tokens = [x for x in away.split() if len(x) > 2]
+        if not home_tokens or not away_tokens:
+            continue
+        if not all(t in combined for t in home_tokens) or not all(t in combined for t in away_tokens):
+            continue
+        url = link["url"]
+        if url not in _tofiko_match_cache:
+            try:
+                _tofiko_match_cache[url] = _prediction_page_text(_public_get(url))
+            except Exception:
+                _tofiko_match_cache[url] = ""
+        if _tofiko_match_cache[url]:
+            return _tofiko_match_cache[url], url
+    return "", ""
 
 
 def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
     import re
     if page.get("status") != "PAGE_REACHABLE":
         return None
+
+    if source.get("key") == "tofiko":
+        text, match_url = _tofiko_match_page(source, page, fixture)
+        if not text:
+            return None
+        home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
+        # Tofiko match previews publish "Our model H% / D% / A%" in public text.
+        prob = re.search(r"our model\s+(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%", text, re.I)
+        if prob:
+            home_p, draw_p, away_p = map(float, prob.groups())
+            if home_p > away_p and home_p > draw_p:
+                selection, selected_team, confidence = "HOME", home, home_p
+            elif away_p > home_p and away_p > draw_p:
+                selection, selected_team, confidence = "AWAY", away, away_p
+            else:
+                return None
+            snippet = re.sub(r"\s+", " ", text)
+            return {
+                "source": source["name"], "source_url": match_url, "market": "WIN",
+                "selection": selection, "selected_team": selected_team,
+                "model_probability": confidence,
+                "evidence": "Tofiko public match preview: highest of its published home/draw/away model probabilities",
+                "snippet": snippet[:420],
+            }
+        return None
+
     text = page.get("text", "")
     home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
     hp, ap = _team_pos(text, home), _team_pos(text, away)
-    if hp < 0 or ap < 0:
-        return None
-    # Keep the excerpt tightly attached to this fixture; a broad window can
-    # accidentally borrow another match’s market label from the same page.
-    if abs(hp - ap) > 300:
+    if hp < 0 or ap < 0 or abs(hp - ap) > 300:
         return None
     lo, hi = min(hp, ap), min(len(text), max(hp, ap) + 150)
     window = text[lo:hi]
@@ -1538,9 +1644,7 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
         market, selection, evidence = "BTTS", "YES", "public page explicitly labels BTTS"
     elif re.search(r"over\s*1\.5|over 1.5 goals|more than one goal", low):
         market, selection, evidence = "OVER_1_5", "OVER 1.5", "public page explicitly labels Over 1.5"
-    else:
-        # Opta publishes a three-way win-probability line. Use it only when
-        # the page explicitly associates percentages with this fixture.
+    if not market:
         prob_match = re.search(r"win probability:.*?([0-9]+(?:\.[0-9]+)?)%.*?([0-9]+(?:\.[0-9]+)?)%.*?([0-9]+(?:\.[0-9]+)?)%", low)
         if prob_match:
             vals = [float(x) for x in prob_match.groups()]
@@ -1549,26 +1653,16 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
             elif vals[2] > vals[1] and vals[2] > vals[0]:
                 market, selection = "WIN", "AWAY"
             if market:
-                evidence = "Opta published three-way win probabilities"
+                evidence = "public page published three-way win probabilities"
         if not market:
             if re.search(r"home win|home team to win", low):
                 market, selection, evidence = "WIN", "HOME", "public page labels home win"
             elif re.search(r"away win|away team to win", low):
                 market, selection, evidence = "WIN", "AWAY", "public page labels away win"
-            else:
-                # A named team followed by 'to win' is accepted only if the
-                # corresponding team name occurs in the same local snippet.
-                if re.search(r"to win", low):
-                    if hp <= ap:
-                        market, selection = "WIN", "HOME"
-                    else:
-                        market, selection = "WIN", "AWAY"
-                    evidence = "public page contains a team-to-win pick"
     if not market:
         return None
     return {"source": source["name"], "source_url": source["url"], "market": market,
             "selection": selection, "evidence": evidence, "snippet": window[:420]}
-
 
 def _daily_fixture_candidates(match_date: date):
     fixtures = []
@@ -1598,7 +1692,7 @@ def prediction_source_status():
     statuses = []
     for source in PREDICTION_SOURCES:
         page = _get_prediction_page(source)
-        statuses.append({k: v for k, v in page.items() if k != "text"})
+        statuses.append({k: v for k, v in page.items() if k not in ("text", "fixture_links")})
     reachable = sum(1 for x in statuses if x["status"] == "PAGE_REACHABLE")
     return {"version": VERSION, "sources": statuses, "selected_source_count": len(PREDICTION_SOURCES),
             "reachable_public_pages": reachable,
@@ -1673,5 +1767,5 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "sources": source_status, "fixture_errors": fixture_errors,
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
-        "warning": "Public HTML may change and some sources cover only selected leagues/markets. A reachable page is not proof of complete feed coverage. Research scores are evidence-ranking scores, not future probabilities."}
+        "warning": "Public HTML may change and some sources cover only selected leagues/markets. Tofiko WIN evidence is read from public match-preview probabilities; BTTS and Over 1.5 are not inferred from historical frequency. A reachable page is not proof of complete feed coverage. Research scores are evidence-ranking scores, not future probabilities."}
 
