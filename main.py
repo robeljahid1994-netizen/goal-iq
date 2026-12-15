@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.9.1"
+VERSION = "4.9.2"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1800,27 +1800,33 @@ def _tofiko_native_fixtures(page: dict, match_date: date):
 
 
 def _tofiko_public_win_pick(fixture: dict):
-    """Extract an explicitly labelled home/draw/away probability from Tofiko text."""
+    """Return only an explicitly published straight home/away win pick.
+
+    A highest 1X2 probability is not itself a published WIN selection, and
+    Tofiko double-chance picks (e.g. "Team or draw", 1X, X2) must never be
+    relabelled as straight WIN bets.
+    """
     import re
-    text = fixture.get("source_text", "")
-    # Tofiko states that public match pages expose home/draw/away probabilities.
-    patterns = [
-        # Current Tofiko match pages publish the model in home/draw/away order,
-        # e.g. "Our model 31% / 23% / 46%" beneath the three team labels.
-        r"(?:our\s+)?model\s*(?:probabilit(?:y|ies))?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%",
-        r"home(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away(?:\s+win)?\s*[:\-]?\s*(\d{1,2}(?:\.\d+)?)\s*%",
-        r"home\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?draw\s+(\d{1,2}(?:\.\d+)?)\s*%[\s\S]{0,100}?away\s+(\d{1,2}(?:\.\d+)?)\s*%",
-    ]
-    for pattern in patterns:
-        m = re.search(pattern, text, re.I)
-        if m:
-            home_p, draw_p, away_p = map(float, m.groups())
-            if all(0 <= x <= 100 for x in (home_p, draw_p, away_p)) and abs(home_p + draw_p + away_p - 100) <= 8:
-                if home_p > max(draw_p, away_p):
-                    return {"market":"WIN","selection":"HOME","model_probability":home_p}
-                if away_p > max(draw_p, home_p):
-                    return {"market":"WIN","selection":"AWAY","model_probability":away_p}
-                return None
+    text = fixture.get("source_text", "") or ""
+    lower = re.sub(r"\s+", " ", text.lower())
+
+    # Reject double-chance / draw-protected markets before looking for teams.
+    double_chance_patterns = (
+        r"\bor\s+draw\b", r"\bdouble\s+chance\b",
+        r"\b1x\b", r"\bx2\b", r"\bdraw\s+no\s+bet\b",
+        r"\bwin\s+or\s+draw\b", r"\bto\s+win\s+or\s+draw\b",
+    )
+    if any(re.search(pattern, lower) for pattern in double_chance_patterns):
+        return None
+
+    # Require an explicit straight-win label. Do not infer a WIN from the
+    # largest value in an "Our model H% / D% / A%" probability triplet.
+    home = (fixture.get("home_team", "") or "").strip()
+    away = (fixture.get("away_team", "") or "").strip()
+    if home and re.search(r"(?:to\s+win|straight\s+win)", lower) and re.search(re.escape(home.lower()), lower):
+        return {"market": "WIN", "selection": "HOME", "model_probability": None}
+    if away and re.search(r"(?:to\s+win|straight\s+win)", lower) and re.search(re.escape(away.lower()), lower):
+        return {"market": "WIN", "selection": "AWAY", "model_probability": None}
     return None
 
 
@@ -1871,7 +1877,7 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
             "market": "WIN", "selection": pick["selection"],
             "selected_team": selected_team,
             "model_probability": pick["model_probability"],
-            "evidence": "Tofiko public match page explicitly labels home/draw/away probabilities",
+            "evidence": "Tofiko public match page explicitly publishes a straight home/away win pick",
             "snippet": fixture.get("source_text", "")[:420],
         }
 
