@@ -2,7 +2,6 @@ import os
 import csv
 import io
 import base64
-import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -10,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.5.0"
+VERSION = "4.7.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1421,10 +1420,10 @@ def open_matchday_research(fixture_key: str):
 # match previews. The adapter follows those public links and reads the 1X2
 # model probabilities shown on each match preview. It does not use private APIs.
 PREDICTION_SOURCES = [
-    {"key": "tofiko", "name": "Tofiko", "url": "https://tofiko.com/predictions", "markets": ["WIN"], "mode": "PUBLIC_PAGE"},
-    {"key": "squawka", "name": "Squawka Signal", "url": "https://www.squawka.com/en/bet/football-tips/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
-    {"key": "matchoutlook", "name": "MatchOutlook", "url": "https://www.matchoutlook.com/todays-football-predictions/", "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_PAGE"},
-    {"key": "opta", "name": "Opta Analyst", "url": "https://theanalyst.com/articles/opta-football-predictions", "markets": [], "mode": "CONTEXT_ONLY"},
+    {"key": "tofiko", "name": "Tofiko", "url": "https://tofiko.com/predictions", "discovery_urls": ["https://tofiko.com/predictions"], "markets": ["WIN"], "mode": "PUBLIC_PAGE"},
+    {"key": "squawka", "name": "Squawka Signal", "url": "https://www.squawka.com/en/news/", "discovery_urls": ["https://www.squawka.com/en/news/", "https://www.squawka.com/en/bet/football-tips/"], "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_ARTICLES"},
+    {"key": "matchoutlook", "name": "MatchOutlook", "url": "https://www.matchoutlook.com/todays-football-predictions/", "discovery_urls": ["https://www.matchoutlook.com/todays-football-predictions/", "https://www.matchoutlook.com/"], "markets": ["WIN", "BTTS", "OVER_1_5"], "mode": "PUBLIC_ARTICLES"},
+    {"key": "opta", "name": "Opta Analyst", "url": "https://theanalyst.com/articles/opta-football-predictions", "discovery_urls": ["https://theanalyst.com/articles/opta-football-predictions", "https://theanalyst.com/competition/match-preview/articles"], "markets": ["WIN"], "mode": "PUBLIC_ARTICLES"},
 ]
 _prediction_page_cache = {}
 _prediction_page_cache_at = {}
@@ -1459,22 +1458,61 @@ def _prediction_page_text(html: str) -> str:
 
 
 def _prediction_links(html: str, base_url: str):
-    """Return same-site public prediction links and their visible anchor text."""
-    import re
-    from html import unescape
+    """Extract same-site prediction links from ordinary server-rendered HTML."""
+    from html.parser import HTMLParser
     from urllib.parse import urljoin, urlparse
+    from html import unescape
+
+    class AnchorParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.items = []
+            self.href = None
+            self.label = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() == "a":
+                self.href = dict(attrs).get("href")
+                self.label = []
+
+        def handle_data(self, data):
+            if self.href is not None:
+                self.label.append(data)
+
+        def handle_endtag(self, tag):
+            if tag.lower() == "a" and self.href is not None:
+                self.items.append((self.href, " ".join(self.label)))
+                self.href = None
+                self.label = []
+
+    parser = AnchorParser()
+    try:
+        parser.feed(html or "")
+    except Exception:
+        pass
+
     found = []
-    for m in re.finditer(r"(?is)<a\b[^>]*href\s*=\s*([\"\'])(.*?)\1[^>]*>(.*?)</a>", html):
-        href, label = m.group(2), re.sub(r"<[^>]+>", " ", m.group(3))
+    for href, label in parser.items:
+        if not href:
+            continue
         url = urljoin(base_url, unescape(href)).split("#", 1)[0]
         parsed = urlparse(url)
         if parsed.netloc.lower() not in ("tofiko.com", "www.tofiko.com"):
             continue
-        if "/predictions/" not in parsed.path:
+        if not parsed.path.startswith("/predictions/"):
             continue
-        label = " ".join(unescape(label).split())
-        found.append({"url": url, "label": label})
-    # Stable URL deduplication.
+        found.append({"url": url, "label": " ".join(unescape(label).split())})
+
+    # Some pages expose canonical prediction paths in embedded markup rather
+    # than normal anchors. Accept only same-site relative paths from this HTML.
+    if not found:
+        import re
+        for raw in re.findall(r"(?:href|url)\s*[:=]\s*[\"\']([^\"\']*/predictions/[^\"\']+)[\"\']", html or "", re.I):
+            url = urljoin(base_url, raw.replace("\\/", "/")).split("#", 1)[0]
+            parsed = urlparse(url)
+            if parsed.netloc.lower() in ("tofiko.com", "www.tofiko.com"):
+                found.append({"url": url, "label": ""})
+
     unique, seen = [], set()
     for item in found:
         if item["url"] not in seen:
@@ -1482,6 +1520,48 @@ def _prediction_links(html: str, base_url: str):
             unique.append(item)
     return unique
 
+
+
+def _generic_article_links(html: str, base_url: str, source_key: str):
+    """Find same-site public prediction/preview articles; never follow off-site links."""
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin, urlparse
+    from html import unescape
+    import re
+
+    host = urlparse(base_url).netloc.lower().replace("www.", "")
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True); self.items=[]; self.href=None; self.label=[]
+        def handle_starttag(self, tag, attrs):
+            if tag.lower()=="a": self.href=dict(attrs).get("href"); self.label=[]
+        def handle_data(self, data):
+            if self.href is not None: self.label.append(data)
+        def handle_endtag(self, tag):
+            if tag.lower()=="a" and self.href is not None:
+                self.items.append((self.href," ".join(self.label))); self.href=None; self.label=[]
+    parser=Parser()
+    try: parser.feed(html or "")
+    except Exception: pass
+    out=[]; seen=set()
+    for href,label in parser.items:
+        if not href: continue
+        url=urljoin(base_url,unescape(href)).split("#",1)[0]
+        u=urlparse(url); link_host=u.netloc.lower().replace("www.","")
+        if link_host != host or u.scheme not in ("http","https"): continue
+        path=u.path.lower().rstrip("/")
+        if not path or path=="/": continue
+        if source_key=="squawka":
+            allowed=path.startswith("/en/news/") or path.startswith("/en/bet/")
+        elif source_key=="matchoutlook":
+            allowed=any(x in path for x in ("prediction","preview","news","football-tips"))
+        elif source_key=="opta":
+            allowed=path.startswith("/articles/") or "/match-preview/" in path
+        else: allowed=False
+        label=" ".join(unescape(label).split())
+        if not allowed or not re.search(r"predict|preview|tip|bet|match|football|supercomputer",path+" "+label,re.I): continue
+        if url not in seen: seen.add(url); out.append({"url":url,"label":label})
+    return out
 
 def _public_get(url: str):
     response = _session.get(
@@ -1496,65 +1576,77 @@ def _public_get(url: str):
 
 
 def _get_prediction_page(source: dict) -> dict:
-    key = source["key"]
-    now = datetime.now(timezone.utc)
-    if key in _prediction_page_cache and (now - _prediction_page_cache_at.get(key, now)).total_seconds() < 600:
+    import re
+    from urllib.parse import urlparse
+    key=source["key"]; now=datetime.now(timezone.utc)
+    if key in _prediction_page_cache and (now-_prediction_page_cache_at.get(key,now)).total_seconds()<600:
         return _prediction_page_cache[key]
-
-    result = {
-        "key": key, "name": source["name"], "url": source["url"],
-        "status": "UNAVAILABLE", "matches_parsed": 0, "error": None,
-        "text": "", "fixture_links": [], "page_text_chars": 0,
-    }
-    if source.get("mode") == "CONTEXT_ONLY":
-        result["status"] = "CONTEXT_ONLY"
-        result["note"] = "Public Opta page is competition-level context, not a daily match-pick feed."
-        _prediction_page_cache[key] = result
-        _prediction_page_cache_at[key] = now
-        return result
-
-    try:
-        html = _public_get(source["url"])
-        result["text"] = _prediction_page_text(html)
-        result["status"] = "PAGE_REACHABLE"
-        if key == "tofiko":
-            # The landing page is only an index. Follow its public league links,
-            # then collect each league's public upcoming match-preview links.
-            league_links = [
-                x for x in _prediction_links(html, source["url"])
-                if re.fullmatch(r"/predictions/[a-z0-9-]+/?", __import__("urllib.parse").parse.urlparse(x["url"]).path)
-            ]
-            # Avoid the main index and keep a bounded number of current league pages.
-            for league in league_links[:30]:
-                try:
-                    league_html = _public_get(league["url"])
-                    result["text"] += " " + _prediction_page_text(league_html)
-                    for link in _prediction_links(league_html, league["url"]):
-                        path = __import__("urllib.parse").parse.urlparse(link["url"]).path.rstrip("/")
-                        parts = path.split("/")
-                        # Match previews are /predictions/<league>/<home>-vs-<away>.
-                        if len(parts) >= 4 and "-vs-" in parts[-1]:
-                            result["fixture_links"].append({
-                                "url": link["url"], "label": link["label"],
-                                "league_url": league["url"],
-                            })
-                except Exception:
-                    # A single unavailable league must not discard other public pages.
-                    continue
-            dedup, seen = [], set()
-            for link in result["fixture_links"]:
-                if link["url"] not in seen:
-                    seen.add(link["url"])
-                    dedup.append(link)
-            result["fixture_links"] = dedup
-        result["page_text_chars"] = len(result["text"])
-    except Exception as exc:
-        result["error"] = str(exc)[:240]
-
-    _prediction_page_cache[key] = result
-    _prediction_page_cache_at[key] = now
+    result={"key":key,"name":source["name"],"url":source["url"],"status":"UNAVAILABLE",
+            "matches_parsed":0,"error":None,"text":"","article_texts":[],"article_links_found":0,
+            "articles_scanned":0,"articles_failed":0,"article_errors":[],"attempted_pages":[],
+            "page_text_chars":0,"fixture_links":[],"league_links_found":0,"league_pages_scanned":0,
+            "league_pages_failed":0,"league_page_errors":[],"fixture_links_found":0}
+    successful=[]; errors=[]
+    urls=source.get("discovery_urls") or [source["url"]]
+    for index_url in urls:
+        try:
+            html=_public_get(index_url); successful.append(index_url)
+            text=_prediction_page_text(html)
+            result["text"] += " " + text
+            result["attempted_pages"].append({"url":index_url,"status":"PAGE_REACHABLE"})
+            if key=="tofiko":
+                league_links=[]
+                for item in _prediction_links(html,index_url):
+                    path=urlparse(item["url"]).path.rstrip("/"); parts=[x for x in path.split("/") if x]
+                    if len(parts)==2 and parts[0]=="predictions": league_links.append(item)
+                result["league_links_found"] += len(league_links)
+                for league in league_links[:20]:
+                    try:
+                        league_html=_public_get(league["url"]); result["league_pages_scanned"]+=1
+                        result["text"] += " " + _prediction_page_text(league_html)
+                        for link in _prediction_links(league_html,league["url"]):
+                            parts=[x for x in urlparse(link["url"]).path.rstrip("/").split("/") if x]
+                            if len(parts)==3 and parts[0]=="predictions" and "-vs-" in parts[-1]:
+                                result["fixture_links"].append({"url":link["url"],"label":link["label"],"league_url":league["url"]})
+                    except Exception as exc:
+                        result["league_pages_failed"]+=1
+                        if len(result["league_page_errors"])<5: result["league_page_errors"].append({"url":league["url"],"error":str(exc)[:180]})
+                continue
+            if source.get("mode")=="PUBLIC_ARTICLES":
+                links=_generic_article_links(html,index_url,key)
+                for link in links:
+                    if link["url"] not in {x["url"] for x in result["article_texts"]}:
+                        result["article_texts"].append({"url":link["url"],"label":link["label"],"text":""})
+        except Exception as exc:
+            err=str(exc)[:220]; errors.append({"url":index_url,"error":err})
+            result["attempted_pages"].append({"url":index_url,"status":"UNAVAILABLE","error":err})
+    # Fetch a bounded number of same-site article pages; respect HTTP 403/robots/access controls.
+    result["article_links_found"]=len(result["article_texts"])
+    for article in result["article_texts"][:18]:
+        try:
+            article["text"]=_prediction_page_text(_public_get(article["url"]))
+            result["articles_scanned"]+=1
+        except Exception as exc:
+            result["articles_failed"]+=1
+            if len(result["article_errors"])<5: result["article_errors"].append({"url":article["url"],"error":str(exc)[:180]})
+    # MatchOutlook's daily list itself is useful even if its article index is empty.
+    result["article_texts"]=[x for x in result["article_texts"] if x.get("text")]
+    if key=="tofiko":
+        unique=[]; seen=set()
+        for item in result["fixture_links"]:
+            if item["url"] not in seen: seen.add(item["url"]); unique.append(item)
+        result["fixture_links"]=unique; result["fixture_links_found"]=len(unique)
+        if not result["league_links_found"]: result["parser_note"]="Landing page loaded, but no public league links were detected."
+        elif not unique: result["parser_note"]="League pages loaded, but no public match-preview links were detected."
+    if successful:
+        result["status"]="PAGE_REACHABLE"
+        result["page_text_chars"]=len(result["text"])+sum(len(x.get("text", "")) for x in result["article_texts"])
+    else:
+        result["error"]="; ".join(x["error"] for x in errors[:3]) or "No public page could be loaded"
+    if source.get("mode")=="PUBLIC_ARTICLES" and not result["article_texts"]:
+        result["parser_note"]="Index page may load, but no readable public prediction articles were extracted."
+    _prediction_page_cache[key]=result; _prediction_page_cache_at[key]=now
     return result
-
 
 def _team_pos(text: str, team: str):
     import re
@@ -1571,26 +1663,51 @@ def _team_pos(text: str, team: str):
 
 def _normal_team_name(value: str) -> str:
     import re
-    value = (value or "").lower()
-    value = re.sub(r"\b(fc|cf|afc|sc|club|the)\b", " ", value)
-    return " ".join(re.findall(r"[a-z0-9]+", value))
+    value = (value or "").lower().replace("&", " and ")
+    value = re.sub(r"\b(fc|cf|afc|sc|club|the|football club)\b", " ", value)
+    tokens = re.findall(r"[a-z0-9]+", value)
+    aliases = {"utd": "united", "man": "manchester", "spurs": "tottenham", "wolves": "wolverhampton"}
+    tokens = [aliases.get(token, token) for token in tokens if token not in {"fc", "cf", "afc", "sc"}]
+    return " ".join(tokens)
+
+
+def _team_name_matches(left: str, right: str) -> bool:
+    """Conservative name match allowing common FC/United/short-name variants."""
+    a = set(_normal_team_name(left).split())
+    b = set(_normal_team_name(right).split())
+    if not a or not b:
+        return False
+    if a == b or a.issubset(b) or b.issubset(a):
+        return True
+    overlap = len(a & b)
+    return overlap >= 2 and overlap / max(len(a), len(b)) >= 0.60
 
 
 def _tofiko_match_page(source: dict, page: dict, fixture: dict):
-    """Fetch only a public match-preview link that matches both fixture teams."""
+    """Find the public Tofiko preview whose home/away sides match the fixture."""
     from urllib.parse import urlparse
-    home = _normal_team_name(fixture.get("home_team", ""))
-    away = _normal_team_name(fixture.get("away_team", ""))
+    home = fixture.get("home_team", "")
+    away = fixture.get("away_team", "")
+
     for link in page.get("fixture_links", []):
-        label = _normal_team_name(link.get("label", ""))
-        path = _normal_team_name(urlparse(link["url"]).path.split("/")[-1].replace("-vs-", " "))
-        combined = label + " " + path
-        home_tokens = [x for x in home.split() if len(x) > 2]
-        away_tokens = [x for x in away.split() if len(x) > 2]
-        if not home_tokens or not away_tokens:
+        slug = urlparse(link["url"]).path.rstrip("/").split("/")[-1]
+        sides = slug.split("-vs-")
+        matched = False
+        if len(sides) == 2:
+            matched = (
+                _team_name_matches(sides[0].replace("-", " "), home)
+                and _team_name_matches(sides[1].replace("-", " "), away)
+            ) or (
+                _team_name_matches(sides[1].replace("-", " "), home)
+                and _team_name_matches(sides[0].replace("-", " "), away)
+            )
+        if not matched:
+            label = link.get("label", "")
+            # Anchor labels may include a date/time; require both team names.
+            matched = _team_name_matches(home, label) and _team_name_matches(away, label)
+        if not matched:
             continue
-        if not all(t in combined for t in home_tokens) or not all(t in combined for t in away_tokens):
-            continue
+
         url = link["url"]
         if url not in _tofiko_match_cache:
             try:
@@ -1612,58 +1729,68 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
         if not text:
             return None
         home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
-        # Tofiko match previews publish "Our model H% / D% / A%" in public text.
-        prob = re.search(r"our model\s+(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%\s*/\s*(\d{1,2}(?:\.\d+)?)\s*%", text, re.I)
-        if prob:
-            home_p, draw_p, away_p = map(float, prob.groups())
-            if home_p > away_p and home_p > draw_p:
-                selection, selected_team, confidence = "HOME", home, home_p
-            elif away_p > home_p and away_p > draw_p:
-                selection, selected_team, confidence = "AWAY", away, away_p
-            else:
-                return None
-            snippet = re.sub(r"\s+", " ", text)
-            return {
-                "source": source["name"], "source_url": match_url, "market": "WIN",
-                "selection": selection, "selected_team": selected_team,
-                "model_probability": confidence,
-                "evidence": "Tofiko public match preview: highest of its published home/draw/away model probabilities",
-                "snippet": snippet[:420],
-            }
-        return None
 
-    text = page.get("text", "")
-    home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
-    hp, ap = _team_pos(text, home), _team_pos(text, away)
-    if hp < 0 or ap < 0 or abs(hp - ap) > 300:
-        return None
-    lo, hi = min(hp, ap), min(len(text), max(hp, ap) + 150)
-    window = text[lo:hi]
-    low = window.lower()
-    market, selection, evidence = None, None, None
-    if re.search(r"both teams to score|both teams score|\bbtts\b", low):
-        market, selection, evidence = "BTTS", "YES", "public page explicitly labels BTTS"
-    elif re.search(r"over\s*1\.5|over 1.5 goals|more than one goal", low):
-        market, selection, evidence = "OVER_1_5", "OVER 1.5", "public page explicitly labels Over 1.5"
-    if not market:
-        prob_match = re.search(r"win probability:.*?([0-9]+(?:\.[0-9]+)?)%.*?([0-9]+(?:\.[0-9]+)?)%.*?([0-9]+(?:\.[0-9]+)?)%", low)
-        if prob_match:
-            vals = [float(x) for x in prob_match.groups()]
-            if vals[0] > vals[1] and vals[0] > vals[2]:
-                market, selection = "WIN", "HOME"
-            elif vals[2] > vals[1] and vals[2] > vals[0]:
-                market, selection = "WIN", "AWAY"
-            if market:
-                evidence = "public page published three-way win probabilities"
+        # Current public preview format: "Model backs <team><probability>%".
+        # The old parser expected the obsolete "Our model H% / D% / A%" text.
+        pick = re.search(r"model\s+backs\s+(.{2,90}?)\s*(\d{1,3}(?:\.\d+)?)\s*%", text, re.I)
+        if not pick:
+            return None
+        picked_team = re.sub(r"\s+", " ", pick.group(1)).strip(" .:-")
+        confidence = float(pick.group(2))
+        if not (0 < confidence <= 100):
+            return None
+
+        if _team_name_matches(picked_team, home):
+            selection, selected_team = "HOME", home
+        elif _team_name_matches(picked_team, away):
+            selection, selected_team = "AWAY", away
+        else:
+            # A Draw or unrelated label is not a WIN selection.
+            return None
+
+        snippet = re.sub(r"\s+", " ", text)
+        return {
+            "source": source["name"], "source_url": match_url, "market": "WIN",
+            "selection": selection, "selected_team": selected_team,
+            "model_probability": confidence,
+            "evidence": "Tofiko public match preview explicitly names its model-backed team and publishes its probability",
+            "snippet": snippet[:420],
+        }
+
+    home,away=fixture.get("home_team",""),fixture.get("away_team","")
+    units=[]
+    if page.get("text"): units.append({"url":source["url"],"text":page["text"]})
+    units.extend({"url":a.get("url",source["url"]),"text":a.get("text","")} for a in page.get("article_texts",[]))
+    for unit in units:
+        text=unit["text"]
+        hp,ap=_team_pos(text,home),_team_pos(text,away)
+        if hp<0 or ap<0 or abs(hp-ap)>650: continue
+        lo=max(0,min(hp,ap)-220); hi=min(len(text),max(hp,ap)+650)
+        window=text[lo:hi]; low=window.lower()
+        market=selection=evidence=None
+        # Prefer explicit published tip labels over generic narrative language.
+        if re.search(r"both teams to score|both teams score|\bbtts\b",low):
+            market,selection,evidence="BTTS","YES","article explicitly labels Both Teams To Score"
+        elif re.search(r"over\s*1\.5(?:\s+goals)?|more than one goal|at least two goals",low):
+            market,selection,evidence="OVER_1_5","OVER 1.5","article explicitly labels Over 1.5 goals"
         if not market:
-            if re.search(r"home win|home team to win", low):
-                market, selection, evidence = "WIN", "HOME", "public page labels home win"
-            elif re.search(r"away win|away team to win", low):
-                market, selection, evidence = "WIN", "AWAY", "public page labels away win"
-    if not market:
-        return None
-    return {"source": source["name"], "source_url": source["url"], "market": market,
-            "selection": selection, "evidence": evidence, "snippet": window[:420]}
+            # Opta's public match prediction cards publish ordered Home/Draw/Away percentages.
+            prob_match=re.search(r"win probability:\s*[^%]{0,100}?([0-9]+(?:\.[0-9]+)?)%\s*[^%]{0,80}?([0-9]+(?:\.[0-9]+)?)%\s*[^%]{0,80}?([0-9]+(?:\.[0-9]+)?)%",low)
+            if prob_match:
+                vals=[float(x) for x in prob_match.groups()]
+                if vals[0]>vals[1] and vals[0]>vals[2]: market,selection="WIN","HOME"
+                elif vals[2]>vals[1] and vals[2]>vals[0]: market,selection="WIN","AWAY"
+                if market: evidence="article publishes explicit three-way win probabilities"
+        if not market:
+            # Use explicit match-pick wording only; don't interpret generic 'backed' prose.
+            if re.search(r"\b(home win|home team to win|hosts to win|home victory)\b",low):
+                market,selection,evidence="WIN","HOME","article explicitly predicts a home win"
+            elif re.search(r"\b(away win|away team to win|visitors to win|away victory)\b",low):
+                market,selection,evidence="WIN","AWAY","article explicitly predicts an away win"
+        if market:
+            return {"source":source["name"],"source_url":unit["url"],"market":market,
+                    "selection":selection,"evidence":evidence,"snippet":window[:420]}
+    return None
 
 def _daily_fixture_candidates(match_date: date):
     fixtures = []
@@ -1693,7 +1820,7 @@ def prediction_source_status():
     statuses = []
     for source in PREDICTION_SOURCES:
         page = _get_prediction_page(source)
-        statuses.append({k: v for k, v in page.items() if k not in ("text", "fixture_links")})
+        statuses.append({k: v for k, v in page.items() if k not in ("text", "fixture_links", "article_texts")})
     reachable = sum(1 for x in statuses if x["status"] == "PAGE_REACHABLE")
     return {"version": VERSION, "sources": statuses, "selected_source_count": len(PREDICTION_SOURCES),
             "reachable_public_pages": reachable,
@@ -1759,7 +1886,17 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
                 break
     source_status = [{"name": pages[s["key"]]["name"], "url": s["url"],
                       "status": pages[s["key"]]["status"],
-                      "matches_parsed": sum(1 for f in fixtures if _prediction_for_fixture(s, pages[s["key"]], f))}
+                      "matches_parsed": sum(1 for f in fixtures if _prediction_for_fixture(s, pages[s["key"]], f)),
+                      "league_links_found": pages[s["key"]].get("league_links_found", 0),
+                      "league_pages_scanned": pages[s["key"]].get("league_pages_scanned", 0),
+                      "league_pages_failed": pages[s["key"]].get("league_pages_failed", 0),
+                      "fixture_links_found": pages[s["key"]].get("fixture_links_found", 0),
+                      "article_links_found": pages[s["key"]].get("article_links_found", 0),
+                      "articles_scanned": pages[s["key"]].get("articles_scanned", 0),
+                      "articles_failed": pages[s["key"]].get("articles_failed", 0),
+                      "attempted_pages": pages[s["key"]].get("attempted_pages", []),
+                      "article_errors": pages[s["key"]].get("article_errors", []),
+                      "parser_note": pages[s["key"]].get("parser_note")}
                      for s in PREDICTION_SOURCES]
     complete = len(selected) == 5
     return {"date": match_date.isoformat(), "engine": "GOAL IQ Best Available 5",
@@ -1768,5 +1905,5 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "sources": source_status, "fixture_errors": fixture_errors,
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
-        "warning": "Public HTML may change and some sources cover only selected leagues/markets. Tofiko WIN evidence is read from public match-preview probabilities; BTTS and Over 1.5 are not inferred from historical frequency. A reachable page is not proof of complete feed coverage. Research scores are evidence-ranking scores, not future probabilities."}
+        "warning": "GOAL IQ discovers public prediction/news indexes and reads a bounded set of same-site public articles. HTTP 403, unavailable pages, and unreadable articles are reported, never bypassed. Only explicit article predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
 
