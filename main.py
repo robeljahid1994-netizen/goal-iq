@@ -9,7 +9,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-VERSION = "4.7.0"
+VERSION = "4.8.0"
 SEASON_START = date(2026, 7, 1)
 SEASON_END = date(2027, 6, 30)
 BANGLADESH_TZ = timezone(timedelta(hours=6))
@@ -1187,8 +1187,6 @@ def sportmonks_fixtures(match_date: _date = Query(default_factory=current_bangla
         if item.get("id"):
             fixtures.append(item)
     return {"provider": "Sportmonks", "date": match_date.isoformat(), "results": len(fixtures), "response": fixtures, "league_status": leagues}
-
-
 @app.get("/sm/research/{fixture_id}")
 def sportmonks_research(fixture_id: int):
     fixture_payload = sm_get(f"/fixtures/{fixture_id}", {"include": "participants;league;season;state;scores"})
@@ -1694,17 +1692,13 @@ def _tofiko_match_page(source: dict, page: dict, fixture: dict):
         sides = slug.split("-vs-")
         matched = False
         if len(sides) == 2:
-            matched = (
-                _team_name_matches(sides[0].replace("-", " "), home)
-                and _team_name_matches(sides[1].replace("-", " "), away)
-            ) or (
-                _team_name_matches(sides[1].replace("-", " "), home)
-                and _team_name_matches(sides[0].replace("-", " "), away)
-            )
+            left, right = (x.replace("-", " ") for x in sides)
+            matched = (_team_name_matches(left, home) and _team_name_matches(right, away)) or (_team_name_matches(right, home) and _team_name_matches(left, away))
         if not matched:
+            # Anchor labels sometimes include the full team names while the
+            # URL slug uses shortened names. Check each side independently.
             label = link.get("label", "")
-            # Anchor labels may include a date/time; require both team names.
-            matched = _team_name_matches(home, label) and _team_name_matches(away, label)
+            matched = bool(label) and _team_pos(label, home) >= 0 and _team_pos(label, away) >= 0
         if not matched:
             continue
 
@@ -1730,23 +1724,33 @@ def _prediction_for_fixture(source: dict, page: dict, fixture: dict):
             return None
         home, away = fixture.get("home_team", ""), fixture.get("away_team", "")
 
-        # Current public preview format: "Model backs <team><probability>%".
-        # The old parser expected the obsolete "Our model H% / D% / A%" text.
-        pick = re.search(r"model\s+backs\s+(.{2,90}?)\s*(\d{1,3}(?:\.\d+)?)\s*%", text, re.I)
-        if not pick:
+        # Current public previews vary between formats such as:
+        # "Model backs Arsenal 64%", "Model backs Arsenal to win (64%)",
+        # and "Model backs Arsenal with a 64% chance". Match the named
+        # fixture teams explicitly instead of greedily treating all words
+        # between "backs" and the percentage as the team name.
+        marker = re.search(r"model\s+backs\s+", text, re.I)
+        if not marker:
             return None
-        picked_team = re.sub(r"\s+", " ", pick.group(1)).strip(" .:-")
-        confidence = float(pick.group(2))
-        if not (0 < confidence <= 100):
+        tail = text[marker.end():marker.end() + 260]
+        team_hits = []
+        for side, team in (("HOME", home), ("AWAY", away)):
+            tokens = re.findall(r"[a-z0-9]+", _normal_team_name(team))
+            if not tokens:
+                continue
+            team_pattern = r"(?<![a-z0-9])" + r"[^a-z0-9]+".join(re.escape(x) for x in tokens) + r"(?![a-z0-9])"
+            found = re.search(team_pattern, tail, re.I)
+            if found:
+                # The probability must follow the named team and be close to it.
+                prob = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", tail[found.end():found.end() + 110], re.I)
+                if prob:
+                    confidence = float(prob.group(1))
+                    if 0 < confidence <= 100:
+                        team_hits.append((found.start(), side, team, confidence))
+        if not team_hits:
             return None
-
-        if _team_name_matches(picked_team, home):
-            selection, selected_team = "HOME", home
-        elif _team_name_matches(picked_team, away):
-            selection, selected_team = "AWAY", away
-        else:
-            # A Draw or unrelated label is not a WIN selection.
-            return None
+        team_hits.sort(key=lambda item: item[0])
+        _, selection, selected_team, confidence = team_hits[0]
 
         snippet = re.sub(r"\s+", " ", text)
         return {
@@ -1805,6 +1809,10 @@ def _daily_fixture_candidates(match_date: date):
         fixtures.extend(data.get("response", []))
     except Exception as exc:
         errors.append({"provider": "Open Matchday", "error": str(getattr(exc, "detail", exc))[:220]})
+    # Keep the empty-feed condition visible: a reachable prediction page is
+    # not itself a verified fixture feed, so never manufacture fixture dates.
+    if not fixtures and not errors:
+        errors.append({"provider": "fixture_feeds", "error": "Both fixture providers returned no fixtures for this date; prediction pages are not used to guess fixture dates."})
     # Deduplicate same fixture from two fixture providers.
     unique, seen = [], set()
     for f in fixtures:
@@ -1906,4 +1914,6 @@ def daily_best_available_predictions(match_date: date = Query(default_factory=cu
         "message": ("Five selections assembled from public-page evidence. Research score is source agreement, not a calibrated probability." if complete else
                     f"Only {len(selected)} of 5 target slots had verifiable public-source evidence for this date. No unsupported picks were added."),
         "warning": "GOAL IQ discovers public prediction/news indexes and reads a bounded set of same-site public articles. HTTP 403, unavailable pages, and unreadable articles are reported, never bypassed. Only explicit article predictions are counted; no market is inferred from historical frequency. Research scores are evidence-ranking scores, not future probabilities."}
+
+
 
